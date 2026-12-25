@@ -238,6 +238,8 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
   const deltaPct = statType === 'expense' ? analytics.expenseDeltaPct : analytics.incomeDeltaPct;
   const deltaAmount =
     statType === 'expense' ? analytics.expenseDeltaAmount : analytics.incomeDeltaAmount;
+  const useProjectedExpenseCmp =
+    statType === 'expense' && analytics.isProjectedComparison;
   const activeTotal = statType === 'expense' ? analytics.expense : analytics.income;
   const prevTotal = statType === 'expense' ? analytics.prevExpense : analytics.prevIncome;
   const activeMovers =
@@ -476,7 +478,7 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
               <div className={`flex items-center gap-1 text-[11px] mt-1 font-semibold flex-wrap ${getDeltaToneClass(deltaAmount, statType)}`}>
                 {deltaAmount >= 0 ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
                 <span>
-                  较上期 {formatSignedMoney(deltaAmount)}
+                  {useProjectedExpenseCmp ? '预估较上期' : '较上期'} {formatSignedMoney(deltaAmount)}
                   {deltaPct !== null ? ` (${deltaPct > 0 ? '+' : ''}${deltaPct}%)` : ''}
                 </span>
               </div>
@@ -746,7 +748,9 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
               {growthTab === 'io'
                 ? '收入、支出与结余走势对比'
                 : growthTab === 'growth'
-                  ? `较上期${statType === 'expense' ? '支出' : '收入'}环比增量曲线`
+                  ? useProjectedExpenseCmp
+                    ? '当期按期末预估支出较上期环比增量曲线'
+                    : `较上期${statType === 'expense' ? '支出' : '收入'}环比增量曲线`
                   : `Top 4 ${statType === 'expense' ? '支出' : '收入'}分类趋势（点击图例显隐）`}
             </span>
           </div>
@@ -819,9 +823,13 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
         {growthTab === 'growth' && (
           <div className="space-y-2">
             <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
-              <span>正值表示较上期增加，负值表示较上期减少</span>
-              <span className={`font-bold tabular-nums ${getDeltaToneClass(deltaAmount, statType)}`}>
-                本期 {formatSignedMoney(deltaAmount)}
+              <span>
+                {useProjectedExpenseCmp
+                  ? '当期按期末预估总支出与上期完整周期对比'
+                  : '正值表示较上期增加，负值表示较上期减少'}
+              </span>
+              <span className={`font-bold tabular-nums shrink-0 ${getDeltaToneClass(deltaAmount, statType)}`}>
+                {useProjectedExpenseCmp ? '本期预估' : '本期'} {formatSignedMoney(deltaAmount)}
               </span>
             </div>
             <div className="h-44 w-full">
@@ -940,7 +948,9 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
         <div className="glass-card rounded-3xl p-4 space-y-3" data-no-tab-swipe="true">
           <div className="flex items-center justify-between gap-2">
             <span className="text-sm font-bold text-[var(--text-primary)]">分类环比涨跌榜</span>
-            <span className="text-[11px] text-[var(--text-muted)]">对比上一周期变动额</span>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              {useProjectedExpenseCmp ? '按期末预估对比上期' : '对比上一周期变动额'}
+            </span>
           </div>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div className="glass-surface rounded-2xl p-3 space-y-2">
@@ -963,7 +973,10 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
                       <div className="min-w-0 flex-1">
                         <MarqueeText text={m.category.name} className="font-semibold text-[var(--text-primary)]" />
                         <div className="text-[10px] text-[var(--text-muted)] tabular-nums">
-                          {formatMoney(m.prevAmount, currency, hide)} → {formatMoney(m.currentAmount, currency, hide)}
+                          {formatMoney(m.prevAmount, currency, hide)} →{' '}
+                          {useProjectedExpenseCmp && m.projectedAmount !== null
+                            ? `预估 ${formatMoney(m.projectedAmount, currency, hide)}`
+                            : formatMoney(m.currentAmount, currency, hide)}
                         </div>
                       </div>
                     </div>
@@ -998,7 +1011,10 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
                       <div className="min-w-0 flex-1">
                         <MarqueeText text={m.category.name} className="font-semibold text-[var(--text-primary)]" />
                         <div className="text-[10px] text-[var(--text-muted)] tabular-nums">
-                          {formatMoney(m.prevAmount, currency, hide)} → {formatMoney(m.currentAmount, currency, hide)}
+                          {formatMoney(m.prevAmount, currency, hide)} →{' '}
+                          {useProjectedExpenseCmp && m.projectedAmount !== null
+                            ? `预估 ${formatMoney(m.projectedAmount, currency, hide)}`
+                            : formatMoney(m.currentAmount, currency, hide)}
                         </div>
                       </div>
                     </div>
@@ -1020,7 +1036,9 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
       <div className="glass-card rounded-3xl p-4 space-y-3" data-no-tab-swipe="true">
         <div className="flex items-center justify-between gap-2">
           <span className="text-sm font-bold text-[var(--text-primary)]">分类构成占比与深度指标</span>
-          <span className="text-[11px] text-[var(--text-muted)]">点击分类展开趋势曲线</span>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            {useProjectedExpenseCmp ? '增幅按预估对比上期 · 点展开' : '点击分类展开趋势曲线'}
+          </span>
         </div>
 
         {activeCatList.length === 0 ? (
@@ -1126,7 +1144,9 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
                               {item.category.name} · {period === 'day' ? '近7日趋势' : '本期走势曲线'}
                             </span>
                             <span className={`font-semibold tabular-nums ${getDeltaToneClass(item.deltaAmount, statType)}`}>
-                              上期 {formatMoney(item.prevAmount, currency, hide)} ({formatSignedMoney(item.deltaAmount)})
+                              {useProjectedExpenseCmp && item.projectedAmount !== null
+                                ? `预估 ${formatMoney(item.projectedAmount, currency, hide)} · 较上期 ${formatSignedMoney(item.deltaAmount)}`
+                                : `上期 ${formatMoney(item.prevAmount, currency, hide)} (${formatSignedMoney(item.deltaAmount)})`}
                             </span>
                           </div>
                           <div className="h-24 w-full">

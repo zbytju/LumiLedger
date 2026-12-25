@@ -130,7 +130,7 @@ export function exportAnalyticsWorkbookBase64(payload: AnalyticsExportPayload): 
     ['说明: 本表仅包含统计维度汇总分析数据，不含任何单笔收支转账流水明细'],
     [],
     ['核心指标', `数值(${baseCode})`, '说明 / 对比'],
-    ['本期总支出', n2(analytics.expense), `上期 ${fmtAmount(currencySymbol, analytics.prevExpense)} · 环比 ${fmtSignedAmount(currencySymbol, analytics.expenseDeltaAmount)} (${fmtPct(analytics.expenseDeltaPct)})`],
+    ['本期总支出', n2(analytics.expense), `上期 ${fmtAmount(currencySymbol, analytics.prevExpense)} · ${analytics.isProjectedComparison ? '预估环比' : '环比'} ${fmtSignedAmount(currencySymbol, analytics.expenseDeltaAmount)} (${fmtPct(analytics.expenseDeltaPct)})`],
     ['本期总收入', n2(analytics.income), `上期 ${fmtAmount(currencySymbol, analytics.prevIncome)} · 环比 ${fmtSignedAmount(currencySymbol, analytics.incomeDeltaAmount)} (${fmtPct(analytics.incomeDeltaPct)})`],
     ['本期结余', n2(analytics.balance), analytics.savingsRate !== null ? `储蓄结余率 ${analytics.savingsRate}%` : '暂无收入记录'],
     ['统计覆盖笔数', analytics.count, `活跃消费 ${analytics.activeSpendDays} 天 · 零消费 ${analytics.noSpendDays} 天 / 周期 ${analytics.totalPeriodDays} 天`],
@@ -207,7 +207,7 @@ export function exportAnalyticsWorkbookBase64(payload: AnalyticsExportPayload): 
   const catRows: Array<Array<string | number>> = [
     [`${periodTitle} · 分类深度汇总（${accountScopeDisplay}）`],
     [],
-    ['【支出分类统计】'],
+    ['【支出分类统计】', analytics.isProjectedComparison ? '说明：进行中周期，支出环比按期末预估金额与上期完整周期对比' : ''],
     catTableHeader,
     ...mapCatRows(analytics.expenseByCategory),
     [
@@ -245,12 +245,19 @@ export function exportAnalyticsWorkbookBase64(payload: AnalyticsExportPayload): 
       analytics.incomeDeltaPct !== null ? analytics.incomeDeltaPct : '—',
     ],
     [],
-    ['【支出分类环比涨跌榜】', '分类', `上期(${baseCode})`, `本期(${baseCode})`, `变动额(${baseCode})`, '环比变化(%)'],
+    [
+      '【支出分类环比涨跌榜】',
+      '分类',
+      `上期(${baseCode})`,
+      analytics.isProjectedComparison ? `本期预估(${baseCode})` : `本期(${baseCode})`,
+      `变动额(${baseCode})`,
+      analytics.isProjectedComparison ? '预估环比(%)' : '环比变化(%)',
+    ],
     ...analytics.expenseMovers.rising.map((m) => [
       '增长最快',
       m.category.name,
       n2(m.prevAmount),
-      n2(m.currentAmount),
+      n2(analytics.isProjectedComparison && m.projectedAmount !== null ? m.projectedAmount : m.currentAmount),
       n2(m.deltaAmount),
       m.deltaPct !== null ? m.deltaPct : '—',
     ]),
@@ -258,7 +265,7 @@ export function exportAnalyticsWorkbookBase64(payload: AnalyticsExportPayload): 
       '缩减最多',
       m.category.name,
       n2(m.prevAmount),
-      n2(m.currentAmount),
+      n2(analytics.isProjectedComparison && m.projectedAmount !== null ? m.projectedAmount : m.currentAmount),
       n2(m.deltaAmount),
       m.deltaPct !== null ? m.deltaPct : '—',
     ]),
@@ -699,7 +706,7 @@ export function renderAnalyticsReportCanvas(payload: AnalyticsExportPayload): {
       {
         label: '本期总支出',
         value: fmtAmount(sym, analytics.expense),
-        sub: `较上期 ${fmtSignedAmount(sym, analytics.expenseDeltaAmount)} (${fmtPct(analytics.expenseDeltaPct)})`,
+        sub: `${analytics.isProjectedComparison ? '预估较上期' : '较上期'} ${fmtSignedAmount(sym, analytics.expenseDeltaAmount)} (${fmtPct(analytics.expenseDeltaPct)})`,
         subColor: deltaHex(analytics.expenseDeltaAmount, true),
         bg: '#FAF5FF',
       },
@@ -1040,7 +1047,7 @@ export function renderAnalyticsReportCanvas(payload: AnalyticsExportPayload): {
         const deltaStr =
           item.prevAmount === 0 && item.amount > 0
             ? '本期新增'
-            : `环比 ${fmtSignedAmount(sym, item.deltaAmount)} (${fmtPct(item.deltaPct)})`;
+            : `${catCardUseExpense && analytics.isProjectedComparison ? '预估环比' : '环比'} ${fmtSignedAmount(sym, item.deltaAmount)} (${fmtPct(item.deltaPct)})`;
         ctx.fillStyle =
           item.prevAmount === 0 && item.amount > 0
             ? '#D97706'
@@ -1060,7 +1067,11 @@ export function renderAnalyticsReportCanvas(payload: AnalyticsExportPayload): {
     fillCard(ctx, PAD, y, CW, hMovers);
     ctx.fillStyle = '#0F172A';
     ctx.font = `800 25px ${FONT_STACK}`;
-    ctx.fillText('支出分类环比涨跌榜', PAD + 32, y + 46);
+    ctx.fillText(
+      analytics.isProjectedComparison ? '支出分类环比涨跌榜（按期末预估对比上期）' : '支出分类环比涨跌榜',
+      PAD + 32,
+      y + 46
+    );
 
     const colW = (CW - 64 - 20) / 2;
     const renderMoverCol = (
@@ -1092,7 +1103,11 @@ export function renderAnalyticsReportCanvas(payload: AnalyticsExportPayload): {
         ctx.fillStyle = '#64748B';
         ctx.font = `500 15px ${FONT_STACK}`;
         ctx.fillText(
-          `${fmtAmount(sym, m.prevAmount)} → ${fmtAmount(sym, m.currentAmount)}`,
+          `${fmtAmount(sym, m.prevAmount)} → ${
+            analytics.isProjectedComparison && m.projectedAmount !== null
+              ? `预估 ${fmtAmount(sym, m.projectedAmount)}`
+              : fmtAmount(sym, m.currentAmount)
+          }`,
           cx + 20,
           ry + 46
         );

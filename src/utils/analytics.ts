@@ -36,6 +36,7 @@ export interface CategoryStat {
   avgPerDay: number;
   maxTxAmount: number;
   prevAmount: number;
+  projectedAmount: number | null;
   deltaAmount: number;
   deltaPct: number | null;
   series: CategorySeriesPoint[];
@@ -45,6 +46,7 @@ export interface CategoryStat {
 export interface CategoryMover {
   category: Category;
   currentAmount: number;
+  projectedAmount: number | null;
   prevAmount: number;
   deltaAmount: number;
   deltaPct: number | null;
@@ -53,6 +55,7 @@ export interface CategoryMover {
 export interface MultiPeriodPoint {
   label: string;
   expense: number;
+  projectedExpense: number | null;
   income: number;
   balance: number;
   expenseDelta: number | null;
@@ -121,6 +124,8 @@ export interface PeriodAnalytics {
   medianExpenseTx: number;
   savingsRate: number | null;
   projectedExpense: number | null;
+  isProjectedComparison: boolean;
+  elapsedDays: number;
   activeSpendDays: number;
   noSpendDays: number;
   totalPeriodDays: number;
@@ -262,6 +267,8 @@ export function computePeriodAnalytics(
     isOngoingPeriod && period !== 'day'
       ? round2((expense / daysSpan) * totalPeriodDays)
       : null;
+  const isProjectedComparison =
+    isOngoingPeriod && period !== 'day' && daysSpan < totalPeriodDays;
   const activeSpendDays = spendDateKeys.size;
   const noSpendDays = Math.max(0, daysSpan - activeSpendDays);
 
@@ -327,6 +334,11 @@ export function computePeriodAnalytics(
       }
       const prevAmt = round2(prevCatMap.get(cid) || 0);
       const roundedAmt = round2(amt);
+      const useProjection = type === 'expense' && isProjectedComparison;
+      const projectedAmt = useProjection
+        ? round2((amt / daysSpan) * totalPeriodDays)
+        : null;
+      const compareAmt = projectedAmt !== null ? projectedAmt : roundedAmt;
       const seriesTxs =
         period === 'day'
           ? bookTx.filter((t) => t.type === type && t.categoryId === cid)
@@ -340,8 +352,9 @@ export function computePeriodAnalytics(
         avgPerDay: round2(amt / daysSpan),
         maxTxAmount: round2(maxTx),
         prevAmount: prevAmt,
-        deltaAmount: round2(roundedAmt - prevAmt),
-        deltaPct: calcDeltaPct(roundedAmt, prevAmt),
+        projectedAmount: projectedAmt,
+        deltaAmount: round2(compareAmt - prevAmt),
+        deltaPct: calcDeltaPct(compareAmt, prevAmt),
         series: bucketizeCategory(bucketTpl, seriesTxs),
         transactions: [...list].sort((a, b) => b.amount - a.amount),
       });
@@ -359,21 +372,25 @@ export function computePeriodAnalytics(
   ): { rising: CategoryMover[]; falling: CategoryMover[] } => {
     const curMap = new Map(stats.map((s) => [s.category.id, s]));
     const allIds = new Set<string>([...curMap.keys(), ...prevCatMap.keys()]);
+    const useProjection = type === 'expense' && isProjectedComparison;
     const movers: CategoryMover[] = [];
     for (const cid of allIds) {
       const curStat = curMap.get(cid);
       const curAmt = curStat ? curStat.amount : 0;
+      const projectedAmt = useProjection ? (curStat?.projectedAmount ?? 0) : null;
+      const compareAmt = projectedAmt !== null ? projectedAmt : curAmt;
       const prevAmt = round2(prevCatMap.get(cid) || 0);
-      const deltaAmount = round2(curAmt - prevAmt);
+      const deltaAmount = round2(compareAmt - prevAmt);
       if (deltaAmount === 0) continue;
       const resolvedCat =
         curStat?.category || catMap.get(cid) || { ...fallbackCat, type };
       movers.push({
         category: resolvedCat,
         currentAmount: curAmt,
+        projectedAmount: projectedAmt,
         prevAmount: prevAmt,
         deltaAmount,
-        deltaPct: calcDeltaPct(curAmt, prevAmt),
+        deltaPct: calcDeltaPct(compareAmt, prevAmt),
       });
     }
     return {
@@ -397,8 +414,10 @@ export function computePeriodAnalytics(
     label: string;
     txs: Transaction[];
     expense: number;
+    projectedExpense: number | null;
     income: number;
   }> = [];
+  const nowMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   for (let offset = -6; offset <= 0; offset++) {
     const pAnchor = offset === 0 ? anchor : shiftPeriodAnchor(period, anchor, offset);
     const pRange = getPeriodRange(period, pAnchor);
@@ -409,10 +428,29 @@ export function computePeriodAnalytics(
       if (t.type === 'expense') pExp += t.amount;
       else if (t.type === 'income') pInc += t.amount;
     }
+    let pProjectedExp: number | null = null;
+    if (period !== 'day' && now >= pRange.start && now <= pRange.end) {
+      const pStartMid = new Date(
+        pRange.start.getFullYear(),
+        pRange.start.getMonth(),
+        pRange.start.getDate()
+      ).getTime();
+      const pEndMid = new Date(
+        pRange.end.getFullYear(),
+        pRange.end.getMonth(),
+        pRange.end.getDate()
+      ).getTime();
+      const pElapsed = Math.max(1, Math.round((nowMidnight - pStartMid) / 86400000) + 1);
+      const pTotal = Math.max(1, Math.round((pEndMid - pStartMid) / 86400000) + 1);
+      if (pElapsed < pTotal) {
+        pProjectedExp = round2((pExp / pElapsed) * pTotal);
+      }
+    }
     windowAnchors.push({
       label: formatShortPeriodLabel(period, pAnchor, refYear),
       txs: pTxs,
       expense: round2(pExp),
+      projectedExpense: pProjectedExp,
       income: round2(pInc),
     });
   }
@@ -421,14 +459,17 @@ export function computePeriodAnalytics(
   for (let i = 1; i < windowAnchors.length; i++) {
     const cur = windowAnchors[i];
     const prev = windowAnchors[i - 1];
+    const curExpCmp = cur.projectedExpense !== null ? cur.projectedExpense : cur.expense;
+    const prevExpCmp = prev.projectedExpense !== null ? prev.projectedExpense : prev.expense;
     multiPeriodTrend.push({
       label: cur.label,
       expense: cur.expense,
+      projectedExpense: cur.projectedExpense,
       income: cur.income,
       balance: round2(cur.income - cur.expense),
-      expenseDelta: round2(cur.expense - prev.expense),
+      expenseDelta: round2(curExpCmp - prevExpCmp),
       incomeDelta: round2(cur.income - prev.income),
-      expenseGrowthPct: calcDeltaPct(cur.expense, prev.expense),
+      expenseGrowthPct: calcDeltaPct(curExpCmp, prevExpCmp),
       incomeGrowthPct: calcDeltaPct(cur.income, prev.income),
     });
   }
@@ -629,6 +670,9 @@ export function computePeriodAnalytics(
     expense
   );
 
+  const expenseCompareBase =
+    isProjectedComparison && projectedExpense !== null ? projectedExpense : round2(expense);
+
   return {
     expense: round2(expense),
     income: round2(income),
@@ -642,12 +686,14 @@ export function computePeriodAnalytics(
     medianExpenseTx,
     savingsRate,
     projectedExpense,
+    isProjectedComparison,
+    elapsedDays: daysSpan,
     activeSpendDays,
     noSpendDays,
     totalPeriodDays,
-    expenseDeltaAmount: round2(expense - prevExpense),
+    expenseDeltaAmount: round2(expenseCompareBase - prevExpense),
     incomeDeltaAmount: round2(income - prevIncome),
-    expenseDeltaPct: calcDeltaPct(expense, prevExpense),
+    expenseDeltaPct: calcDeltaPct(expenseCompareBase, prevExpense),
     incomeDeltaPct: calcDeltaPct(income, prevIncome),
     chartData,
     cumulativeSeries,

@@ -655,6 +655,8 @@ function buildPeriodDigest(
     avgPerExpenseTx: round2(analytics.avgPerExpenseTx),
     medianExpenseTx: round2(analytics.medianExpenseTx),
     projectedExpense: analytics.projectedExpense !== null ? round2(analytics.projectedExpense) : null,
+    isProjectedComparison: analytics.isProjectedComparison,
+    elapsedDays: analytics.elapsedDays,
     activeSpendDays: analytics.activeSpendDays,
     noSpendDays: analytics.noSpendDays,
     totalPeriodDays: analytics.totalPeriodDays,
@@ -968,7 +970,8 @@ export async function requestDailyAiAnalysis(
     '   - risks (字符串数组，1~3条，每条16~40字，指出增长过快分类、高频小额拿铁因子或冲动消费提醒)',
     '   - suggestions (字符串数组，2~3条，每条16~42字，给出具体可落地的预算/省钱/攒钱建议)',
     '4. 如果某个周期 txCount 为 0，请客观说明该周期暂无记录，healthScore 给 80，并给出轻量化记账起步建议，不要编造不存在的数字。',
-    '5. 全文使用简体中文，金额单位与输入币种保持一致。',
+    '5. 当周期字段 isProjectedComparison 为 true 时，表示该周期尚未结束，expenseDeltaPct、topExpenseCategories[].deltaPct 与 rising/fallingCategories 均为「按当前日均推算的期末预估支出」对比上期完整周期的环比结果，点评环比时请注明按预估口径。',
+    '6. 全文使用简体中文，金额单位与输入币种保持一致。',
   ].join('\n');
 
   const userPrompt = `请直接返回符合上述结构的 JSON 对象。以下是用户截至 ${dataBundle.today} 的账本消费统计摘要（JSON）：\n${JSON.stringify(dataBundle)}`;
