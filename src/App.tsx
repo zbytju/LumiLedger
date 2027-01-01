@@ -50,6 +50,9 @@ const AppShell: React.FC = () => {
   const lastBackPressRef = useRef(0);
 
   const switchToTab = useCallback((nextTab: TabId) => {
+    if (viewportRef.current && viewportRef.current.scrollLeft !== 0) {
+      viewportRef.current.scrollLeft = 0;
+    }
     setActiveTab(nextTab);
     setVisitedTabs((prev) => {
       if (prev.has(nextTab)) return prev;
@@ -58,6 +61,12 @@ const AppShell: React.FC = () => {
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    if (viewportRef.current && viewportRef.current.scrollLeft !== 0) {
+      viewportRef.current.scrollLeft = 0;
+    }
+  }, [activeTab, openAiConfigSignal]);
 
   // Sync Android StatusBar style with theme
   useEffect(() => {
@@ -214,7 +223,7 @@ const AppShell: React.FC = () => {
     visitedTabs.has(id) || Math.abs(idx - activeIdx) <= 1;
 
   return (
-    <div className="h-[100dvh] overflow-hidden relative">
+    <div className="h-[100dvh] overflow-clip relative">
       <AmbientBackground />
       <ToastBanner />
       <ConfirmDialog />
@@ -237,7 +246,7 @@ const AppShell: React.FC = () => {
           setDragOffsetPx(0);
         }}
         onWheel={onPagerWheel}
-        className="relative z-10 max-w-md mx-auto h-[100dvh] overflow-hidden"
+        className="relative z-10 max-w-md mx-auto h-[100dvh] overflow-clip"
       >
         <div
           className="flex w-[400%] h-full pager-track"
@@ -249,7 +258,7 @@ const AppShell: React.FC = () => {
           }}
         >
           {/* Slide 0: 明细 */}
-          <div className="w-1/4 shrink-0 h-[100dvh] overflow-y-auto overscroll-y-contain no-scrollbar px-4 pt-safe">
+          <div data-tab-scroller="true" className="w-1/4 shrink-0 h-[100dvh] overflow-y-auto overscroll-y-contain no-scrollbar px-4 pt-safe">
             {shouldMountTab('ledger', 0) && (
               <LedgerPage
                 isActive={activeTab === 'ledger'}
@@ -267,7 +276,7 @@ const AppShell: React.FC = () => {
           </div>
 
           {/* Slide 1: 统计 */}
-          <div className="w-1/4 shrink-0 h-[100dvh] overflow-y-auto overscroll-y-contain no-scrollbar px-4 pt-safe">
+          <div data-tab-scroller="true" className="w-1/4 shrink-0 h-[100dvh] overflow-y-auto overscroll-y-contain no-scrollbar px-4 pt-safe">
             {shouldMountTab('stats', 1) && (
               <StatsPage
                 onOpenAiConfig={() => {
@@ -279,12 +288,12 @@ const AppShell: React.FC = () => {
           </div>
 
           {/* Slide 2: 资产 */}
-          <div className="w-1/4 shrink-0 h-[100dvh] overflow-y-auto overscroll-y-contain no-scrollbar px-4 pt-safe">
+          <div data-tab-scroller="true" className="w-1/4 shrink-0 h-[100dvh] overflow-y-auto overscroll-y-contain no-scrollbar px-4 pt-safe">
             {shouldMountTab('assets', 2) && <AssetsPage />}
           </div>
 
           {/* Slide 3: 我的 */}
-          <div className="w-1/4 shrink-0 h-[100dvh] overflow-y-auto overscroll-y-contain no-scrollbar px-4 pt-safe">
+          <div data-tab-scroller="true" className="w-1/4 shrink-0 h-[100dvh] overflow-y-auto overscroll-y-contain no-scrollbar px-4 pt-safe">
             {shouldMountTab('profile', 3) && (
               <ProfilePage
                 isActive={activeTab === 'profile'}

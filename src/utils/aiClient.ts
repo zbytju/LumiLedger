@@ -160,6 +160,13 @@ export function normalizeAiAccountIds(
   return Array.from(new Set(accountIds.filter((id) => validSet.has(id)))).sort();
 }
 
+export function resolveDailyAiAccountIds(state: AppState): string[] {
+  if (Array.isArray(state.aiConfig?.accountIds)) {
+    return normalizeAiAccountIds(state.aiConfig.accountIds, state.accounts);
+  }
+  return normalizeAiAccountIds(state.settings.statsDefaultAccountIds, state.accounts);
+}
+
 export function buildAiScopeCacheKey(
   bookId: string,
   period: PeriodType,
@@ -1243,10 +1250,7 @@ export async function requestDailyAiAnalysis(
     return { ok: false, accountIds: [], accountScope: '全部账户', error: '尚未配置大模型 API Key' };
   }
 
-  const validDefaultAccIds = normalizeAiAccountIds(
-    state.settings.statsDefaultAccountIds,
-    state.accounts
-  );
+  const validDefaultAccIds = resolveDailyAiAccountIds(state);
   const scopedTx = filterTransactionsByAccounts(state.transactions, validDefaultAccIds);
   const scopeInfo = buildAccountScopeLabel(validDefaultAccIds, state.accounts);
 

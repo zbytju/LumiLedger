@@ -172,6 +172,8 @@ export interface AiConfig {
   model: string;
   tone: AiTone;
   autoDailySync: boolean;
+  /** undefined = follow statsDefaultAccountIds; [] = all accounts; non-empty = selected account IDs */
+  accountIds?: string[];
 }
 
 export interface AiPeriodReport {

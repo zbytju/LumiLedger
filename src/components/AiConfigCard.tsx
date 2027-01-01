@@ -1,16 +1,19 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
+  Check,
   CheckCircle2,
   Clock,
   Eye,
   EyeOff,
   PlugZap,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Wallet,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { createDefaultAiAnalysis, createDefaultAiConfig } from '../data/defaults';
@@ -19,8 +22,10 @@ import {
   AI_PROVIDER_PRESETS,
   formatSyncDateTime,
   getAiProviderPreset,
+  resolveDailyAiAccountIds,
   testAiConnection,
 } from '../utils/aiClient';
+import { buildAccountScopeLabel } from '../utils/csv';
 import { triggerHaptic } from '../utils/nativeFile';
 import { SmoothCollapse } from './SmoothCollapse';
 
@@ -60,14 +65,44 @@ export const AiConfigCard: React.FC<AiConfigCardProps> = ({ openSignal = 0 }) =>
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
 
+  const selectedAiAccountIds = useMemo(
+    () => resolveDailyAiAccountIds(state),
+    [state]
+  );
+  const selectedAiAccountSet = useMemo(
+    () => new Set(selectedAiAccountIds),
+    [selectedAiAccountIds]
+  );
+  const aiAccountScope = useMemo(
+    () => buildAccountScopeLabel(selectedAiAccountIds, state.accounts),
+    [selectedAiAccountIds, state.accounts]
+  );
+  const isAiAccountFiltered = selectedAiAccountIds.length > 0;
+
   useEffect(() => {
-    if (openSignal > 0) {
-      setExpanded(true);
-      window.setTimeout(() => {
-        cardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }, 180);
-    }
+    if (openSignal <= 0) return;
+    setExpanded(true);
+    // Scroll ONLY the vertical slide container (never scrollIntoView, which mutates horizontal pager scrollLeft during CSS transform transition)
+    const timer = window.setTimeout(() => {
+      const cardEl = cardRef.current;
+      if (!cardEl) return;
+      const scroller = cardEl.closest('[data-tab-scroller="true"]') as HTMLElement | null;
+      if (!scroller) return;
+      const cardRect = cardEl.getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      const targetTop = Math.max(0, scroller.scrollTop + (cardRect.top - scrollerRect.top) - 20);
+      scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
+    }, 280);
+    return () => window.clearTimeout(timer);
   }, [openSignal]);
+
+  const toggleAiAccount = (accId: string) => {
+    triggerHaptic('light');
+    const nextIds = selectedAiAccountSet.has(accId)
+      ? selectedAiAccountIds.filter((id) => id !== accId)
+      : [...selectedAiAccountIds, accId];
+    updateAiConfig({ accountIds: nextIds });
+  };
 
   const handleSelectProvider = (providerId: AiProviderId) => {
     triggerHaptic('light');
@@ -346,6 +381,83 @@ export const AiConfigCard: React.FC<AiConfigCardProps> = ({ openSignal = 0 }) =>
                   {opt.label}
                 </button>
               ))}
+            </div>
+          </div>
+
+          {/* Account Scope Multi-Select for AI Analysis */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Wallet size={12} className="text-[var(--accent-primary)] shrink-0" />
+                <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                  AI 分析账户范围（可多选）
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                    isAiAccountFiltered
+                      ? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]'
+                      : 'glass-pill text-[var(--text-muted)]'
+                  }`}
+                >
+                  {isAiAccountFiltered ? `已选 ${selectedAiAccountIds.length} 个` : '全部账户'}
+                </span>
+              </div>
+              {isAiAccountFiltered && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    updateAiConfig({ accountIds: [] });
+                  }}
+                  className="glass-pill px-2 py-0.5 rounded-full text-[10px] font-semibold text-[var(--accent-primary)] inline-flex items-center gap-1 shrink-0 spring-press"
+                >
+                  <RotateCcw size={9} />
+                  <span>重置全部</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto py-0.5">
+              <button
+                type="button"
+                aria-pressed={!isAiAccountFiltered}
+                onClick={() => {
+                  triggerHaptic('light');
+                  updateAiConfig({ accountIds: [] });
+                }}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 spring-press ${
+                  !isAiAccountFiltered ? 'accent-btn' : 'glass-card text-[var(--text-secondary)]'
+                }`}
+              >
+                全部账户 ({state.accounts.length})
+              </button>
+              {state.accounts.map((acc) => {
+                const selected = selectedAiAccountSet.has(acc.id);
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => toggleAiAccount(acc.id)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 inline-flex items-center gap-1 spring-press ${
+                      selected ? 'accent-btn' : 'glass-card text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {selected ? (
+                      <Check size={11} className="shrink-0" />
+                    ) : (
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: acc.color }}
+                      />
+                    )}
+                    <span>{acc.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)] truncate">
+              当前同步范围：{aiAccountScope.display}（修改后点击下方「立即同步」即可生效）
             </div>
           </div>
 

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -10,10 +11,13 @@ import {
   Cpu,
   Lightbulb,
   RefreshCw,
+  RotateCcw,
   Settings2,
   ShieldAlert,
   Sparkles,
+  Star,
   TrendingUp,
+  Wallet,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { createDefaultAiAnalysis, createDefaultAiConfig, SATISFACTION_META } from '../data/defaults';
@@ -27,6 +31,7 @@ import {
   formatSyncShortTime,
   getAiProviderPreset,
   normalizeAiAccountIds,
+  resolveDailyAiAccountIds,
 } from '../utils/aiClient';
 import { formatMoney } from '../utils/calculator';
 import type { CppPeriodAnalytics } from '../utils/cppEngine';
@@ -76,18 +81,51 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
   hide,
   onOpenAiConfig,
 }) => {
-  const { state, aiSyncing, scopedAiLoadingKey, syncAiAnalysis, generateScopedAiReport } =
-    useStore();
+  const {
+    state,
+    aiSyncing,
+    scopedAiLoadingKey,
+    syncAiAnalysis,
+    generateScopedAiReport,
+    updateAiConfig,
+    showToast,
+  } = useStore();
   const aiConfig = state.aiConfig || createDefaultAiConfig();
   const aiAnalysis = state.aiAnalysis || createDefaultAiAnalysis();
 
-  const sortedSelectedAccountIds = useMemo(
+  const [customAiAccountIds, setCustomAiAccountIds] = useState<string[] | null>(null);
+  const [showAccountPicker, setShowAccountPicker] = useState(false);
+
+  const statsSelectedAccountIds = useMemo(
     () => normalizeAiAccountIds(selectedAccountIds, state.accounts),
     [selectedAccountIds, state.accounts]
   );
-  const defaultStatsAccountIds = useMemo(
-    () => normalizeAiAccountIds(state.settings.statsDefaultAccountIds, state.accounts),
-    [state.settings.statsDefaultAccountIds, state.accounts]
+  const statsSelectedKey = useMemo(
+    () => statsSelectedAccountIds.join(','),
+    [statsSelectedAccountIds]
+  );
+
+  // When user changes the top StatsPage account filter, follow it automatically
+  useEffect(() => {
+    setCustomAiAccountIds(null);
+  }, [statsSelectedKey]);
+
+  const defaultAiAccountIds = useMemo(
+    () => resolveDailyAiAccountIds(state),
+    [state]
+  );
+  const sortedSelectedAccountIds = useMemo(() => {
+    if (customAiAccountIds !== null) {
+      return normalizeAiAccountIds(customAiAccountIds, state.accounts);
+    }
+    if (statsSelectedAccountIds.length > 0) {
+      return statsSelectedAccountIds;
+    }
+    return defaultAiAccountIds;
+  }, [customAiAccountIds, statsSelectedAccountIds, defaultAiAccountIds, state.accounts]);
+  const selectedAccountSet = useMemo(
+    () => new Set(sortedSelectedAccountIds),
+    [sortedSelectedAccountIds]
   );
   const accountScopeInfo = useMemo(
     () => buildAccountScopeLabel(sortedSelectedAccountIds, state.accounts),
@@ -107,15 +145,28 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
       ),
     [state.settings.activeBookId, activePeriod, activeAnchor, sortedSelectedAccountIds]
   );
+  const isSameAccountAsDefault = useMemo(
+    () =>
+      sortedSelectedAccountIds.length === defaultAiAccountIds.length &&
+      sortedSelectedAccountIds.every((id, idx) => id === defaultAiAccountIds[idx]),
+    [sortedSelectedAccountIds, defaultAiAccountIds]
+  );
   const isDefaultTodayScope = useMemo(() => {
+    if (customAiAccountIds !== null) return false;
     const isMainPeriod =
       activePeriod === 'month' || activePeriod === 'quarter' || activePeriod === 'year';
     if (!isMainPeriod || !isSamePeriodAsToday(activePeriod, activeAnchor)) return false;
-    return (
-      sortedSelectedAccountIds.length === defaultStatsAccountIds.length &&
-      sortedSelectedAccountIds.every((id, idx) => id === defaultStatsAccountIds[idx])
-    );
-  }, [activePeriod, activeAnchor, sortedSelectedAccountIds, defaultStatsAccountIds]);
+    return isSameAccountAsDefault;
+  }, [customAiAccountIds, activePeriod, activeAnchor, isSameAccountAsDefault]);
+
+  const toggleAiScopeAccount = (accId: string) => {
+    triggerHaptic('light');
+    const base = sortedSelectedAccountIds;
+    const next = base.includes(accId) ? base.filter((id) => id !== accId) : [...base, accId];
+    setCustomAiAccountIds(next);
+    setViewMode('scoped');
+    setScopedError(null);
+  };
 
   const scopedMatched = useMemo(
     () =>
@@ -237,6 +288,29 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {state.accounts.length > 0 && (
+            <button
+              type="button"
+              aria-label="选择 AI 分析账户"
+              title="选择 AI 分析账户"
+              onClick={() => {
+                triggerHaptic('light');
+                setShowAccountPicker((v) => !v);
+              }}
+              className={`px-2 py-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1 spring-press ${
+                showAccountPicker || sortedSelectedAccountIds.length > 0
+                  ? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]'
+                  : 'glass-pill text-[var(--text-secondary)]'
+              }`}
+            >
+              <Wallet size={12} />
+              <span>
+                {sortedSelectedAccountIds.length > 0
+                  ? `${sortedSelectedAccountIds.length}账户`
+                  : '选账户'}
+              </span>
+            </button>
+          )}
           {isConfigured && (
             <button
               type="button"
@@ -273,6 +347,101 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
           )}
         </div>
       </div>
+
+      {/* Collapsible Account Scope Picker for AI Analysis */}
+      <SmoothCollapse open={showAccountPicker}>
+        <div className="glass-surface rounded-2xl p-3 space-y-2 border border-[var(--glass-border-subtle)]">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Wallet size={12} className="text-[var(--accent-primary)] shrink-0" />
+              <span className="text-[11px] font-bold text-[var(--text-primary)] truncate">
+                选择 AI 分析账户（可多选）
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {!isSameAccountAsDefault && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    updateAiConfig({ accountIds: sortedSelectedAccountIds });
+                    showToast(
+                      sortedSelectedAccountIds.length > 0
+                        ? `已将所选 ${sortedSelectedAccountIds.length} 个账户设为 AI 默认分析范围 ⭐`
+                        : '已将 AI 默认分析范围恢复为全部账户',
+                      'success'
+                    );
+                  }}
+                  className="glass-pill px-2 py-0.5 rounded-full text-[10px] font-semibold text-amber-500 inline-flex items-center gap-1 spring-press"
+                >
+                  <Star size={10} />
+                  <span>设为AI默认</span>
+                </button>
+              )}
+              {sortedSelectedAccountIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setCustomAiAccountIds([]);
+                    setViewMode('scoped');
+                  }}
+                  className="glass-pill px-2 py-0.5 rounded-full text-[10px] font-semibold text-[var(--accent-primary)] inline-flex items-center gap-1 spring-press"
+                >
+                  <RotateCcw size={9} />
+                  <span>全部</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto py-0.5">
+            <button
+              type="button"
+              aria-pressed={sortedSelectedAccountIds.length === 0}
+              onClick={() => {
+                triggerHaptic('light');
+                setCustomAiAccountIds([]);
+                setViewMode('scoped');
+              }}
+              className={`px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 spring-press ${
+                sortedSelectedAccountIds.length === 0
+                  ? 'accent-btn'
+                  : 'glass-card text-[var(--text-secondary)]'
+              }`}
+            >
+              全部账户 ({state.accounts.length})
+            </button>
+            {state.accounts.map((acc) => {
+              const selected = selectedAccountSet.has(acc.id);
+              return (
+                <button
+                  key={acc.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => toggleAiScopeAccount(acc.id)}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 inline-flex items-center gap-1 spring-press ${
+                    selected ? 'accent-btn' : 'glass-card text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {selected ? (
+                    <Check size={11} className="shrink-0" />
+                  ) : (
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: acc.color }}
+                    />
+                  )}
+                  <span>{acc.name}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="text-[10px] text-[var(--text-muted)]">
+            当前目标：{currentPeriodLabel} · {accountScopeInfo.display}
+          </div>
+        </div>
+      </SmoothCollapse>
 
       {/* When viewing a historical period, day/week, or custom account filter, allow switching between current scope and today's daily overview */}
       {!isDefaultTodayScope && (isConfigured || hasDailyReports || scopedMatched) && (

@@ -3,7 +3,7 @@
 兼具**液态毛玻璃美学**、**C++17 原生 NDK 加速引擎**与 **AI 大模型每日财务洞察** 的现代 Android 本地记账应用。
 
 - **包名**：`com.lumiledger.app`
-- **当前版本**：`v2.4.3`（Android 8.0+）
+- **当前版本**：`v2.4.4`（Android 8.0+）
 - **技术栈**：React 19 · TypeScript · Vite 6 · Tailwind CSS · Capacitor 9 · Android NDK C++17 (`liblumiledger_core.so`)
 
 ---
