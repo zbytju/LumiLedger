@@ -392,8 +392,11 @@ export function exportAnalyticsWorkbookBase64(payload: AnalyticsExportPayload): 
   XLSX.utils.book_append_sheet(wb, ws4, '走势与星期规律');
 
   if (aiSection) {
+    const aiTitle = aiSection.allReports
+      ? '流光记账 · AI 大模型月/季/年智能消费分析'
+      : `流光记账 · AI 大模型智能消费分析（${aiSection.activeReport.periodLabel}）`;
     const aiRows: Array<Array<string | number>> = [
-      ['流光记账 · AI 大模型月/季/年智能消费分析'],
+      [aiTitle],
       [
         `模型: ${aiSection.providerLabel || 'AI'} ${aiSection.model || ''}`.trim(),
         `同步时间: ${formatSyncDateTime(aiSection.syncedAt)}`,

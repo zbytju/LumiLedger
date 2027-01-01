@@ -1287,6 +1287,8 @@ export const StatsPage: React.FC<StatsPageProps> = ({ onOpenAiConfig }) => {
       {/* AI Smart Consumption Analysis (replaces rule-based persona & deep insights) */}
       <AiInsightsCard
         activePeriod={period}
+        activeAnchor={anchor}
+        selectedAccountIds={validSelectedAccountIds}
         analytics={analytics}
         cppInsight={cppInsight}
         currency={currency}

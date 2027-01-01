@@ -175,7 +175,7 @@ export interface AiConfig {
 }
 
 export interface AiPeriodReport {
-  period: AiAnalysisPeriodKey;
+  period: PeriodType;
   periodLabel: string;
   personaTitle: string;
   personaEmoji: string;
@@ -192,6 +192,20 @@ export interface AiAnalysisReports {
   year: AiPeriodReport;
 }
 
+export interface AiScopedReportCacheEntry {
+  cacheKey: string;
+  bookId: string;
+  period: PeriodType;
+  periodStartKey: string;
+  periodLabel: string;
+  accountIds: string[];
+  accountScope: string;
+  providerLabel: string;
+  model: string;
+  syncedAt: number;
+  report: AiPeriodReport;
+}
+
 export interface AiAnalysisState {
   status: AiSyncStatus;
   lastAttemptDate?: string;
@@ -204,8 +218,10 @@ export interface AiAnalysisState {
   reportProviderLabel?: string;
   reportModel?: string;
   reportBookId?: string;
+  reportAccountIds?: string[];
   reportAccountScope?: string;
   reports?: AiAnalysisReports;
+  scopedCache?: Record<string, AiScopedReportCacheEntry>;
 }
 
 export interface AppSettings {

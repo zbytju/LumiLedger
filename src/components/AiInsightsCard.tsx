@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -17,17 +17,29 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { createDefaultAiAnalysis, createDefaultAiConfig, SATISFACTION_META } from '../data/defaults';
-import type { AiAnalysisPeriodKey, PeriodType, SatisfactionLevel } from '../types';
+import type { AiAnalysisPeriodKey, AiPeriodReport, PeriodType, SatisfactionLevel } from '../types';
 import type { PeriodAnalytics } from '../utils/analytics';
-import { formatSyncDateTime, formatSyncShortTime, getAiProviderPreset } from '../utils/aiClient';
+import {
+  buildAiScopeCacheKey,
+  findMatchingCachedAiReport,
+  formatAiPeriodLabel,
+  formatSyncDateTime,
+  formatSyncShortTime,
+  getAiProviderPreset,
+  normalizeAiAccountIds,
+} from '../utils/aiClient';
 import { formatMoney } from '../utils/calculator';
 import type { CppPeriodAnalytics } from '../utils/cppEngine';
+import { buildAccountScopeLabel } from '../utils/csv';
+import { isSamePeriodAsToday } from '../utils/date';
 import { triggerHaptic } from '../utils/nativeFile';
 import { MarqueeText } from './MarqueeText';
 import { SmoothCollapse } from './SmoothCollapse';
 
 interface AiInsightsCardProps {
   activePeriod: PeriodType;
+  activeAnchor: Date;
+  selectedAccountIds: string[];
   analytics: PeriodAnalytics;
   cppInsight: CppPeriodAnalytics | null;
   currency: string;
@@ -56,43 +68,139 @@ function getScoreBadgeTone(score: number): { text: string; bg: string; label: st
 
 export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
   activePeriod,
+  activeAnchor,
+  selectedAccountIds,
   analytics,
   cppInsight,
   currency,
   hide,
   onOpenAiConfig,
 }) => {
-  const { state, aiSyncing, syncAiAnalysis } = useStore();
+  const { state, aiSyncing, scopedAiLoadingKey, syncAiAnalysis, generateScopedAiReport } =
+    useStore();
   const aiConfig = state.aiConfig || createDefaultAiConfig();
   const aiAnalysis = state.aiAnalysis || createDefaultAiAnalysis();
+
+  const sortedSelectedAccountIds = useMemo(
+    () => normalizeAiAccountIds(selectedAccountIds, state.accounts),
+    [selectedAccountIds, state.accounts]
+  );
+  const defaultStatsAccountIds = useMemo(
+    () => normalizeAiAccountIds(state.settings.statsDefaultAccountIds, state.accounts),
+    [state.settings.statsDefaultAccountIds, state.accounts]
+  );
+  const accountScopeInfo = useMemo(
+    () => buildAccountScopeLabel(sortedSelectedAccountIds, state.accounts),
+    [sortedSelectedAccountIds, state.accounts]
+  );
+  const currentPeriodLabel = useMemo(
+    () => formatAiPeriodLabel(activePeriod, activeAnchor),
+    [activePeriod, activeAnchor]
+  );
+  const currentCacheKey = useMemo(
+    () =>
+      buildAiScopeCacheKey(
+        state.settings.activeBookId,
+        activePeriod,
+        activeAnchor,
+        sortedSelectedAccountIds
+      ),
+    [state.settings.activeBookId, activePeriod, activeAnchor, sortedSelectedAccountIds]
+  );
+  const isDefaultTodayScope = useMemo(() => {
+    const isMainPeriod =
+      activePeriod === 'month' || activePeriod === 'quarter' || activePeriod === 'year';
+    if (!isMainPeriod || !isSamePeriodAsToday(activePeriod, activeAnchor)) return false;
+    return (
+      sortedSelectedAccountIds.length === defaultStatsAccountIds.length &&
+      sortedSelectedAccountIds.every((id, idx) => id === defaultStatsAccountIds[idx])
+    );
+  }, [activePeriod, activeAnchor, sortedSelectedAccountIds, defaultStatsAccountIds]);
+
+  const scopedMatched = useMemo(
+    () =>
+      findMatchingCachedAiReport(aiAnalysis, {
+        bookId: state.settings.activeBookId,
+        period: activePeriod,
+        anchor: activeAnchor,
+        accountIds: sortedSelectedAccountIds,
+        accountScopeDisplay: accountScopeInfo.display,
+      }),
+    [
+      aiAnalysis,
+      state.settings.activeBookId,
+      activePeriod,
+      activeAnchor,
+      sortedSelectedAccountIds,
+      accountScopeInfo.display,
+    ]
+  );
 
   const [reportTab, setReportTab] = useState<AiAnalysisPeriodKey>(() =>
     activePeriod === 'quarter' || activePeriod === 'year' ? activePeriod : 'month'
   );
+  const [viewMode, setViewMode] = useState<'scoped' | 'daily'>(() =>
+    isDefaultTodayScope ? 'daily' : 'scoped'
+  );
+  const [scopedError, setScopedError] = useState<string | null>(null);
   const [showLegacyFallback, setShowLegacyFallback] = useState(true);
 
-  // Sync card tab when user switches StatsPage to month / quarter / year
+  // Sync card mode/tab when user switches StatsPage period, date anchor, or account filter
   useEffect(() => {
     if (activePeriod === 'month' || activePeriod === 'quarter' || activePeriod === 'year') {
       setReportTab(activePeriod);
     }
-  }, [activePeriod]);
+    setViewMode(isDefaultTodayScope ? 'daily' : 'scoped');
+    setScopedError(null);
+  }, [activePeriod, currentCacheKey, isDefaultTodayScope]);
 
   const isConfigured = Boolean(aiConfig.enabled && aiConfig.apiKey.trim());
-  const hasReports = Boolean(aiAnalysis.reports);
-  const activeReport = aiAnalysis.reports?.[reportTab] || null;
-  const isSyncing = aiSyncing || aiAnalysis.status === 'syncing';
-  const isFailed = !isSyncing && aiAnalysis.status === 'failed';
-  const isSuccess = !isSyncing && aiAnalysis.status === 'success';
+  const hasDailyReports = Boolean(aiAnalysis.reports);
+  const showingScopedMode = !isDefaultTodayScope && viewMode === 'scoped';
+  const activeReport: AiPeriodReport | null = showingScopedMode
+    ? scopedMatched?.report || null
+    : aiAnalysis.reports?.[reportTab] || null;
+  const isScopedSyncing = scopedAiLoadingKey === currentCacheKey;
+  const isDailySyncing = aiSyncing || aiAnalysis.status === 'syncing';
+  const isSyncing = showingScopedMode ? isScopedSyncing : isDailySyncing;
+  const isFailed = !showingScopedMode && !isDailySyncing && aiAnalysis.status === 'failed';
+  const isSuccess = !showingScopedMode && !isDailySyncing && aiAnalysis.status === 'success';
   const preset = getAiProviderPreset(aiConfig.provider);
+  const activeProviderLabel = showingScopedMode
+    ? scopedMatched?.providerLabel
+    : aiAnalysis.reportProviderLabel;
+  const activeModelName = showingScopedMode ? scopedMatched?.model : aiAnalysis.reportModel;
   const modelTag =
-    aiAnalysis.reportProviderLabel && aiAnalysis.reportModel
-      ? `${aiAnalysis.reportProviderLabel} · ${aiAnalysis.reportModel}`
+    activeProviderLabel && activeModelName
+      ? `${activeProviderLabel} · ${activeModelName}`
       : isConfigured
         ? `${preset.shortName} · ${aiConfig.model || preset.defaultModel}`
         : '未配置大模型';
 
+  const handleScopedGenerate = async (force = true) => {
+    triggerHaptic('light');
+    if (!aiConfig.apiKey.trim()) {
+      onOpenAiConfig?.();
+      return;
+    }
+    setScopedError(null);
+    const res = await generateScopedAiReport({
+      period: activePeriod,
+      anchor: activeAnchor,
+      accountIds: sortedSelectedAccountIds,
+      force,
+      silent: false,
+    });
+    if (!res.ok) {
+      setScopedError(res.error || '生成失败，请稍后重试');
+    }
+  };
+
   const handleManualSync = () => {
+    if (showingScopedMode) {
+      void handleScopedGenerate(true);
+      return;
+    }
     triggerHaptic('light');
     if (!aiConfig.apiKey.trim()) {
       onOpenAiConfig?.();
@@ -116,7 +224,10 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
           </div>
           <div className="min-w-0 flex-1">
             <div className="text-[11px] text-[var(--accent-primary)] font-bold tracking-wider flex items-center gap-1">
-              <Sparkles size={11} /> AI 智能数据分析（月 / 季 / 年）
+              <Sparkles size={11} />{' '}
+              {showingScopedMode
+                ? `AI 智能数据分析 · ${currentPeriodLabel}`
+                : 'AI 智能数据分析（月 / 季 / 年）'}
             </div>
             <MarqueeText
               text={modelTag}
@@ -134,7 +245,17 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
               className="glass-pill px-2.5 py-1.5 rounded-xl text-[11px] font-semibold text-[var(--accent-primary)] inline-flex items-center gap-1 spring-press disabled:opacity-60"
             >
               <RefreshCw size={12} className={isSyncing ? 'animate-spin' : ''} />
-              <span>{isSyncing ? '分析中' : isFailed ? '重新同步' : '刷新'}</span>
+              <span>
+                {isSyncing
+                  ? '分析中'
+                  : showingScopedMode
+                    ? scopedMatched
+                      ? '刷新'
+                      : '生成'
+                    : isFailed
+                      ? '重新同步'
+                      : '刷新'}
+              </span>
             </button>
           )}
           {onOpenAiConfig && (
@@ -153,13 +274,110 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
         </div>
       </div>
 
-      {/* Sync Status & Timestamp Strip (always visible when AI is configured or has sync state) */}
-      {(isConfigured || aiAnalysis.status !== 'idle' || hasReports) && (
+      {/* When viewing a historical period, day/week, or custom account filter, allow switching between current scope and today's daily overview */}
+      {!isDefaultTodayScope && (isConfigured || hasDailyReports || scopedMatched) && (
+        <div className="glass-pill p-1 rounded-2xl relative grid grid-cols-2 text-xs">
+          <div
+            className="absolute top-1 bottom-1 left-1 rounded-xl accent-btn transition-transform duration-[380ms] ease-[cubic-bezier(0.22,1.12,0.36,1)]"
+            style={{
+              width: 'calc((100% - 8px) / 2)',
+              transform: `translate3d(${viewMode === 'scoped' ? 0 : 100}%, 0, 0)`,
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic('light');
+              setViewMode('scoped');
+            }}
+            className={`relative z-10 py-1 px-2 rounded-xl font-semibold truncate transition-colors duration-200 ${
+              viewMode === 'scoped' ? 'text-white' : 'text-[var(--text-secondary)]'
+            }`}
+          >
+            当前视图 ({currentPeriodLabel})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic('light');
+              setViewMode('daily');
+            }}
+            className={`relative z-10 py-1 px-2 rounded-xl font-semibold truncate transition-colors duration-200 ${
+              viewMode === 'daily' ? 'text-white' : 'text-[var(--text-secondary)]'
+            }`}
+          >
+            今日概览 (月/季/年)
+          </button>
+        </div>
+      )}
+
+      {/* Scoped View Status Strip */}
+      {showingScopedMode && (isConfigured || scopedMatched) && (
+        <div
+          className={`rounded-2xl px-3 py-2 text-[11px] space-y-1 border ${
+            scopedError
+              ? 'bg-rose-500/10 border-rose-500/25 text-rose-600'
+              : isScopedSyncing
+                ? 'bg-violet-500/10 border-violet-500/25 text-[var(--accent-primary)]'
+                : scopedMatched
+                  ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-600'
+                  : 'glass-surface border-[var(--glass-border-subtle)] text-[var(--text-secondary)]'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 font-bold">
+              {isScopedSyncing ? (
+                <>
+                  <RefreshCw size={12} className="animate-spin shrink-0" />
+                  <span>正在生成「{currentPeriodLabel}」AI 消费分析...</span>
+                </>
+              ) : scopedError ? (
+                <>
+                  <AlertTriangle size={13} className="shrink-0" />
+                  <span>当前视图分析失败</span>
+                </>
+              ) : scopedMatched ? (
+                <>
+                  <CheckCircle2 size={13} className="shrink-0" />
+                  <span>已匹配当前视图 · {scopedMatched.report.periodLabel}</span>
+                </>
+              ) : (
+                <>
+                  <Clock size={12} className="shrink-0" />
+                  <span>当前视图尚未生成 AI 分析</span>
+                </>
+              )}
+            </div>
+            {scopedMatched?.syncedAt && (
+              <div className="flex items-center gap-1 text-[10px] font-semibold opacity-90 tabular-nums shrink-0">
+                <Clock size={10} />
+                <span>生成于 {formatSyncDateTime(scopedMatched.syncedAt)}</span>
+              </div>
+            )}
+          </div>
+          <div className="text-[10px] text-[var(--text-muted)] flex items-center justify-between gap-2">
+            <span className="truncate">
+              分析范围：{currentPeriodLabel} · {accountScopeInfo.display}
+            </span>
+            {cppInsight && (
+              <span className="inline-flex items-center gap-0.5 text-emerald-600 shrink-0">
+                <Cpu size={10} /> C++17 {cppInsight.engineTimeUs}μs
+              </span>
+            )}
+          </div>
+          {scopedError && (
+            <div className="text-[11px] leading-snug opacity-95 pt-0.5">{scopedError}</div>
+          )}
+        </div>
+      )}
+
+      {/* Daily Sync Status & Timestamp Strip */}
+      {!showingScopedMode && (isConfigured || aiAnalysis.status !== 'idle' || hasDailyReports) && (
         <div
           className={`rounded-2xl px-3 py-2 text-[11px] space-y-1 border ${
             isFailed
               ? 'bg-rose-500/10 border-rose-500/25 text-rose-600'
-              : isSyncing
+              : isDailySyncing
                 ? 'bg-violet-500/10 border-violet-500/25 text-[var(--accent-primary)]'
                 : isSuccess
                   ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-600'
@@ -168,7 +386,7 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
         >
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-1.5 font-bold">
-              {isSyncing ? (
+              {isDailySyncing ? (
                 <>
                   <RefreshCw size={12} className="animate-spin shrink-0" />
                   <span>正在调用大模型分析本月 / 本季 / 本年数据...</span>
@@ -195,7 +413,7 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
 
             <div className="flex items-center gap-1 text-[10px] font-semibold opacity-90 tabular-nums shrink-0">
               <Clock size={10} />
-              {isSyncing ? (
+              {isDailySyncing ? (
                 <span>开始于 {formatSyncShortTime(aiAnalysis.lastAttemptAt)}</span>
               ) : isFailed ? (
                 <span>失败于 {formatSyncShortTime(aiAnalysis.lastAttemptAt)}</span>
@@ -207,7 +425,7 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
             </div>
           </div>
 
-          {isSyncing && (
+          {isDailySyncing && (
             <div className="text-[10px] opacity-85">
               单次请求同时生成月/季/年三份报告，同步期间请勿强杀后台；若意外中断下次打开将提示失败并支持重试。
             </div>
@@ -253,34 +471,36 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
         </div>
       )}
 
-      {/* Case 1: AI report exists (show even if latest retry failed, preserving history) */}
-      {hasReports && activeReport ? (
+      {/* Case 1: AI report exists for active view */}
+      {activeReport ? (
         <div className="space-y-3">
-          {/* Month / Quarter / Year segmented tabs */}
-          <div className="glass-pill p-1 rounded-2xl relative grid grid-cols-3 text-xs">
-            <div
-              className="absolute top-1 bottom-1 left-1 rounded-xl accent-btn transition-transform duration-[380ms] ease-[cubic-bezier(0.22,1.12,0.36,1)]"
-              style={{
-                width: 'calc((100% - 8px) / 3)',
-                transform: `translate3d(${Math.max(0, tabIdx) * 100}%, 0, 0)`,
-              }}
-            />
-            {AI_PERIOD_TABS.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => {
-                  triggerHaptic('light');
-                  setReportTab(tab.id);
+          {/* Month / Quarter / Year segmented tabs (only in daily overview mode) */}
+          {!showingScopedMode && (
+            <div className="glass-pill p-1 rounded-2xl relative grid grid-cols-3 text-xs">
+              <div
+                className="absolute top-1 bottom-1 left-1 rounded-xl accent-btn transition-transform duration-[380ms] ease-[cubic-bezier(0.22,1.12,0.36,1)]"
+                style={{
+                  width: 'calc((100% - 8px) / 3)',
+                  transform: `translate3d(${Math.max(0, tabIdx) * 100}%, 0, 0)`,
                 }}
-                className={`relative z-10 py-1 rounded-xl font-semibold transition-colors duration-200 ${
-                  reportTab === tab.id ? 'text-white' : 'text-[var(--text-secondary)]'
-                }`}
-              >
-                {tab.label}分析
-              </button>
-            ))}
-          </div>
+              />
+              {AI_PERIOD_TABS.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setReportTab(tab.id);
+                  }}
+                  className={`relative z-10 py-1 rounded-xl font-semibold transition-colors duration-200 ${
+                    reportTab === tab.id ? 'text-white' : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {tab.label}分析
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Persona + Health Score */}
           {(() => {
@@ -399,15 +619,21 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
           </div>
         </div>
       ) : isConfigured ? (
-        /* Configured, but no cached report yet */
+        /* Configured, but no cached report yet for this view */
         <div className="glass-surface rounded-2xl p-4 text-center space-y-2.5">
           <div className="text-xs font-semibold text-[var(--text-primary)]">
-            {isSyncing
-              ? '正在生成本月 / 本季 / 本年 AI 深度分析报告...'
-              : '尚未生成 AI 消费分析报告'}
+            {showingScopedMode
+              ? isSyncing
+                ? `正在生成「${currentPeriodLabel}」AI 消费分析报告...`
+                : `尚未生成「${currentPeriodLabel}」AI 消费分析`
+              : isSyncing
+                ? '正在生成本月 / 本季 / 本年 AI 深度分析报告...'
+                : '尚未生成 AI 消费分析报告'}
           </div>
           <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
-            仅上传脱敏后的月/季/年统计汇总与高频大额摘要，单次调用即可产出三周期结构化财务诊断。
+            {showingScopedMode
+              ? `将按当前所选周期（${currentPeriodLabel}）与账户范围（${accountScopeInfo.display}）单独生成诊断，并在本地缓存供导出复用。`
+              : '仅上传脱敏后的月/季/年统计汇总与高频大额摘要，单次调用即可产出三周期结构化财务诊断。'}
           </p>
           {!isSyncing && (
             <button
@@ -416,7 +642,9 @@ export const AiInsightsCard: React.FC<AiInsightsCardProps> = ({
               className="accent-btn px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 spring-press"
             >
               <Sparkles size={13} />
-              <span>立即同步今日分析</span>
+              <span>
+                {showingScopedMode ? `生成 ${currentPeriodLabel} AI 分析` : '立即同步今日分析'}
+              </span>
             </button>
           )}
         </div>

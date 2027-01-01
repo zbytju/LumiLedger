@@ -1,19 +1,22 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type {
-  AiAnalysisPeriodKey,
+  Account,
   AiAnalysisReports,
+  AiAnalysisState,
   AiApiFormat,
   AiConfig,
   AiPeriodReport,
   AiProviderId,
+  AiScopedReportCacheEntry,
   AiTone,
   AppState,
+  PeriodType,
   Transaction,
 } from '../types';
 import { computePeriodAnalytics } from './analytics';
 import { buildAccountScopeLabel, filterTransactionsByAccounts } from './csv';
 import { getBaseCurrencyCode, getCurrencySymbol } from './currency';
-import { formatPeriodLabel, getPeriodRange, pad2, parseTxDate } from './date';
+import { formatPeriodLabel, getPeriodRange, pad2, parseTxDate, toLocalDateKey } from './date';
 
 export interface AiProviderPreset {
   id: AiProviderId;
@@ -132,6 +135,126 @@ export function formatSyncShortTime(ts?: number): string {
   if (!ts || !Number.isFinite(ts)) return '—';
   const d = new Date(ts);
   return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+export function formatAiPeriodLabel(period: PeriodType, anchor: Date): string {
+  const y = anchor.getFullYear();
+  const m = anchor.getMonth() + 1;
+  const d = anchor.getDate();
+  if (period === 'day') {
+    return `${y}年${m}月${d}日`;
+  }
+  if (period === 'week') {
+    const { start, end } = getPeriodRange('week', anchor);
+    return `${start.getFullYear()}年${start.getMonth() + 1}/${start.getDate()} - ${end.getMonth() + 1}/${end.getDate()}`;
+  }
+  return formatPeriodLabel(period, anchor);
+}
+
+export function normalizeAiAccountIds(
+  accountIds: string[] | undefined,
+  accounts: Account[]
+): string[] {
+  if (!accountIds || accountIds.length === 0) return [];
+  const validSet = new Set(accounts.map((a) => a.id));
+  return Array.from(new Set(accountIds.filter((id) => validSet.has(id)))).sort();
+}
+
+export function buildAiScopeCacheKey(
+  bookId: string,
+  period: PeriodType,
+  anchor: Date,
+  sortedAccountIds: string[]
+): string {
+  const periodStartKey = toLocalDateKey(getPeriodRange(period, anchor).start);
+  const accPart = sortedAccountIds.length > 0 ? sortedAccountIds.join(',') : 'ALL';
+  return `${bookId}::${period}::${periodStartKey}::${accPart}`;
+}
+
+export interface MatchedAiReportResult {
+  report: AiPeriodReport;
+  providerLabel?: string;
+  model?: string;
+  syncedAt?: number;
+  accountScope?: string;
+  source: 'scoped' | 'daily';
+  cacheKey: string;
+}
+
+export function findMatchingCachedAiReport(
+  aiAnalysis: AiAnalysisState | undefined,
+  params: {
+    bookId: string;
+    period: PeriodType;
+    anchor: Date;
+    accountIds: string[];
+    accountScopeDisplay: string;
+  }
+): MatchedAiReportResult | null {
+  if (!aiAnalysis) return null;
+  const sortedAccountIds = [...params.accountIds].sort();
+  const cacheKey = buildAiScopeCacheKey(
+    params.bookId,
+    params.period,
+    params.anchor,
+    sortedAccountIds
+  );
+
+  // 1. Exact scoped cache hit (book + period + periodStart + exact account subset)
+  const scopedHit = aiAnalysis.scopedCache?.[cacheKey];
+  if (scopedHit && scopedHit.report) {
+    return {
+      report: scopedHit.report,
+      providerLabel: scopedHit.providerLabel,
+      model: scopedHit.model,
+      syncedAt: scopedHit.syncedAt,
+      accountScope: scopedHit.accountScope,
+      source: 'scoped',
+      cacheKey,
+    };
+  }
+
+  // 2. Daily 3-period cache hit (only if period is month/quarter/year AND periodLabel, bookId, and account scope all match)
+  if (
+    aiAnalysis.reports &&
+    (params.period === 'month' || params.period === 'quarter' || params.period === 'year')
+  ) {
+    const dailyReport = aiAnalysis.reports[params.period];
+    if (!dailyReport) return null;
+
+    const targetLabel = formatAiPeriodLabel(params.period, params.anchor);
+    if (dailyReport.periodLabel !== targetLabel) return null;
+
+    if (aiAnalysis.reportBookId && aiAnalysis.reportBookId !== params.bookId) {
+      return null;
+    }
+
+    let accountsMatch = false;
+    if (Array.isArray(aiAnalysis.reportAccountIds)) {
+      const savedSorted = [...aiAnalysis.reportAccountIds].sort();
+      accountsMatch =
+        savedSorted.length === sortedAccountIds.length &&
+        savedSorted.every((id, idx) => id === sortedAccountIds[idx]);
+    } else if (aiAnalysis.reportAccountScope) {
+      accountsMatch = aiAnalysis.reportAccountScope === params.accountScopeDisplay;
+    } else {
+      accountsMatch = sortedAccountIds.length === 0;
+    }
+
+    if (accountsMatch) {
+      return {
+        report: dailyReport,
+        providerLabel: aiAnalysis.reportProviderLabel,
+        model: aiAnalysis.reportModel,
+        syncedAt: aiAnalysis.lastSuccessAt,
+        accountScope: aiAnalysis.reportAccountScope || params.accountScopeDisplay,
+        source: 'daily',
+        cacheKey,
+      };
+    }
+  }
+
+  return null;
 }
 
 // ---------- Synchronous In-Flight Sentinel (for Android Force-Kill Detection) ----------
@@ -572,22 +695,22 @@ function round2(n: number): number {
 }
 
 function buildPeriodDigest(
-  period: AiAnalysisPeriodKey,
-  now: Date,
+  period: PeriodType,
+  anchor: Date,
   scopedTransactions: Transaction[],
   state: AppState
 ) {
   const analytics = computePeriodAnalytics(
     scopedTransactions,
     period,
-    now,
+    anchor,
     state.categories,
     state.tags,
     state.settings.activeBookId
   );
 
   const catMap = new Map(state.categories.map((c) => [c.id, c.name]));
-  const { start, end } = getPeriodRange(period, now);
+  const { start, end } = getPeriodRange(period, anchor);
   const periodExpenses = scopedTransactions.filter((t) => {
     if (t.bookId !== state.settings.activeBookId || t.type !== 'expense') return false;
     const dt = parseTxDate(t.date);
@@ -641,7 +764,8 @@ function buildPeriodDigest(
 
   return {
     period,
-    label: formatPeriodLabel(period, now),
+    label: formatAiPeriodLabel(period, anchor),
+    dateRange: `${toLocalDateKey(start)} 至 ${toLocalDateKey(end)}`,
     txCount: analytics.count,
     expense: round2(analytics.expense),
     income: round2(analytics.income),
@@ -849,7 +973,7 @@ function toStringList(val: unknown, maxLen = 4): string[] {
 
 function normalizePeriodReport(
   raw: Record<string, unknown> | undefined,
-  period: AiAnalysisPeriodKey,
+  period: PeriodType,
   fallbackLabel: string
 ): AiPeriodReport {
   const obj = raw && typeof raw === 'object' ? raw : {};
@@ -894,22 +1018,234 @@ function normalizePeriodReport(
   };
 }
 
+function hasReportFields(obj: Record<string, unknown>): boolean {
+  return (
+    typeof obj.summary === 'string' ||
+    typeof obj.personaTitle === 'string' ||
+    Array.isArray(obj.highlights) ||
+    Array.isArray(obj.suggestions) ||
+    typeof obj.healthScore === 'number'
+  );
+}
+
+function unwrapSingleReportCandidate(
+  parsed: Record<string, unknown> | null,
+  period: PeriodType
+): Record<string, unknown> | null {
+  if (!parsed) return null;
+  if (hasReportFields(parsed)) return parsed;
+  const nestedKeys = [period, 'report', 'analysis', 'result', 'data'];
+  for (const key of nestedKeys) {
+    const sub = parsed[key];
+    if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+      const subObj = sub as Record<string, unknown>;
+      if (hasReportFields(subObj)) return subObj;
+    }
+  }
+  return null;
+}
+
+function parseSinglePeriodLlmJson(
+  raw: string,
+  period: PeriodType
+): Record<string, unknown> | null {
+  const cleaned = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim();
+
+  const direct = unwrapSingleReportCandidate(tryParseJsonCandidate(cleaned), period);
+  if (direct) return direct;
+
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let m: RegExpExecArray | null;
+  while ((m = fenceRegex.exec(cleaned)) !== null) {
+    const parsed = unwrapSingleReportCandidate(tryParseJsonCandidate(m[1] || ''), period);
+    if (parsed) return parsed;
+  }
+
+  const objects = extractBalancedJsonObjects(cleaned);
+  for (const objStr of objects) {
+    const parsed = unwrapSingleReportCandidate(tryParseJsonCandidate(objStr), period);
+    if (parsed) return parsed;
+  }
+
+  const first = cleaned.indexOf('{');
+  const last = cleaned.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    const parsed = unwrapSingleReportCandidate(
+      tryParseJsonCandidate(cleaned.slice(first, last + 1)),
+      period
+    );
+    if (parsed) return parsed;
+  }
+
+  return null;
+}
+
+function buildValidBudgetSummary(state: AppState) {
+  const catMap = new Map(state.categories.map((c) => [c.id, c.name]));
+  return {
+    period: state.budget.period,
+    totalAmount: state.budget.totalAmount,
+    categoryLimits: Object.entries(state.budget.categoryLimits || {})
+      .filter(([cid, lim]) => lim > 0 && catMap.has(cid))
+      .slice(0, 6)
+      .map(([cid, lim]) => ({ category: catMap.get(cid)!, limit: lim })),
+  };
+}
+
+function buildSavingsGoalsSummary(state: AppState) {
+  return state.savingsGoals.slice(0, 4).map((g) => ({
+    name: g.name,
+    current: round2(g.currentAmount),
+    target: round2(g.targetAmount),
+    pct: g.targetAmount > 0 ? Math.round((g.currentAmount / g.targetAmount) * 100) : 0,
+    deadline: g.deadline || undefined,
+  }));
+}
+
+export async function requestScopedPeriodAiAnalysis(
+  state: AppState,
+  params: {
+    period: PeriodType;
+    anchor: Date;
+    accountIds?: string[];
+  }
+): Promise<{
+  ok: boolean;
+  entry?: AiScopedReportCacheEntry;
+  error?: string;
+}> {
+  const cfg = state.aiConfig;
+  if (!cfg || !cfg.apiKey.trim()) {
+    return { ok: false, error: '尚未配置大模型 API Key' };
+  }
+  if (!cfg.model.trim()) {
+    return { ok: false, error: '请先填写或选择大模型名称' };
+  }
+
+  const sortedAccountIds = normalizeAiAccountIds(params.accountIds, state.accounts);
+  const scopedTx = filterTransactionsByAccounts(state.transactions, sortedAccountIds);
+  const scopeInfo = buildAccountScopeLabel(sortedAccountIds, state.accounts);
+
+  const baseCode = getBaseCurrencyCode(state.settings);
+  const currencySymbol = getCurrencySymbol(baseCode);
+  const activeBook = state.books.find((b) => b.id === state.settings.activeBookId);
+  const digest = buildPeriodDigest(params.period, params.anchor, scopedTx, state);
+  const { start } = getPeriodRange(params.period, params.anchor);
+  const periodStartKey = toLocalDateKey(start);
+  const cacheKey = buildAiScopeCacheKey(
+    state.settings.activeBookId,
+    params.period,
+    params.anchor,
+    sortedAccountIds
+  );
+
+  const now = new Date();
+  const dataBundle = {
+    today: toLocalDateKey(now),
+    targetPeriod: digest.label,
+    targetDateRange: digest.dateRange,
+    bookName: activeBook?.name || '日常账本',
+    accountScope: scopeInfo.display,
+    currency: `${baseCode} (${currencySymbol})`,
+    budget: buildValidBudgetSummary(state),
+    savingsGoals: buildSavingsGoalsSummary(state),
+    stats: digest,
+  };
+
+  const systemPrompt = [
+    '你是“流光记账 (LumiLedger)”内置的资深个人财务分析专家。',
+    getToneInstruction(cfg.tone || 'balanced'),
+    `请严格围绕用户指定的目标周期「${digest.label}」（${digest.dateRange}）和账户范围「${scopeInfo.display}」的统计摘要，生成一份精准的消费诊断报告。`,
+    '严格要求：',
+    '1. 必须仅输出一个合法的 JSON 对象（不要输出任何 Markdown 解释文字，避免冗长思考，直接输出标准 JSON；字符串内不得出现未转义的双引号或换行符）。',
+    '2. JSON 顶层结构必须直接包含以下字段：',
+    '   - personaTitle (字符串，4~10字，贴合该周期消费特征的人格称号)',
+    '   - personaEmoji (单个代表性 Emoji)',
+    '   - healthScore (0~100整数，结合储蓄率、冲动占比、预算达成与消费结构综合评分)',
+    '   - summary (字符串，55~110字，引用该周期真实金额/占比/环比/代表性备注给出精准总评，严禁把目标周期误写成今天或其他月份)',
+    '   - highlights (字符串数组，2~3条，每条16~40字，突出正面亮点或控制良好的类目)',
+    '   - risks (字符串数组，1~3条，每条16~40字，指出增长过快分类、高频小额拿铁因子或冲动消费提醒)',
+    '   - suggestions (字符串数组，2~3条，每条16~42字，给出具体可落地的预算/省钱/攒钱建议)',
+    '3. 如果该周期 txCount 为 0，请客观说明该周期暂无记录，healthScore 给 80，并给出轻量化记账建议，不要编造不存在的数字。',
+    '4. 当 stats.isProjectedComparison 为 true 时，表示该周期尚未结束，环比指标为「按当前日均推算的期末预估支出」对比上期完整周期，点评环比时请注明按预估口径；当为 false 时，该周期已完整结束（或为日视图），请按实际支出与上期实际支出对比进行复盘。',
+    '5. 全文使用简体中文，金额单位与输入币种保持一致。',
+  ].join('\n');
+
+  const userPrompt = `请直接返回符合上述结构的 JSON 对象。以下是用户「${digest.label}」在账户范围「${scopeInfo.display}」下的消费统计摘要（JSON）：\n${JSON.stringify(dataBundle)}`;
+
+  try {
+    const llmRes = await callLlmText(cfg, systemPrompt, userPrompt, {
+      maxTokens: 4096,
+      timeoutMs: 75000,
+      expectJson: true,
+    });
+    const parsed = parseSinglePeriodLlmJson(llmRes.text, params.period);
+    if (!parsed) {
+      if (llmRes.finishReason === 'length' || llmRes.finishReason === 'MAX_TOKENS') {
+        return {
+          ok: false,
+          error: '大模型输出被长度截断导致 JSON 不完整，请重试或切换为 deepseek-chat',
+        };
+      }
+      const snippet = llmRes.text.replace(/\s+/g, ' ').slice(0, 48);
+      return {
+        ok: false,
+        error: `大模型返回内容解析失败（非标准 JSON${snippet ? `：${snippet}…` : ''}），请重试或更换模型`,
+      };
+    }
+
+    const preset = getAiProviderPreset(cfg.provider);
+    const report = normalizePeriodReport(parsed, params.period, digest.label);
+    const entry: AiScopedReportCacheEntry = {
+      cacheKey,
+      bookId: state.settings.activeBookId,
+      period: params.period,
+      periodStartKey,
+      periodLabel: digest.label,
+      accountIds: sortedAccountIds,
+      accountScope: scopeInfo.display,
+      providerLabel: preset.shortName,
+      model: cfg.model.trim(),
+      syncedAt: Date.now(),
+      report,
+    };
+
+    return { ok: true, entry };
+  } catch (err) {
+    const error =
+      err instanceof SyntaxError
+        ? '大模型返回内容解析失败（非标准 JSON），请重试或更换模型'
+        : err instanceof Error &&
+            /HTTP \d+|认证失败|接口或模型|请求过于频繁|模型服务端|请先填写|未返回|返回内容为空|思考内容过长|长度限制/.test(
+              err.message
+            )
+          ? err.message
+          : formatNetworkError(err);
+    return { ok: false, error };
+  }
+}
+
 export async function requestDailyAiAnalysis(
   state: AppState,
   now = new Date()
 ): Promise<{
   ok: boolean;
   reports?: AiAnalysisReports;
+  accountIds: string[];
   accountScope: string;
   error?: string;
 }> {
   const cfg = state.aiConfig;
   if (!cfg || !cfg.apiKey.trim()) {
-    return { ok: false, accountScope: '全部账户', error: '尚未配置大模型 API Key' };
+    return { ok: false, accountIds: [], accountScope: '全部账户', error: '尚未配置大模型 API Key' };
   }
 
-  const validDefaultAccIds = (state.settings.statsDefaultAccountIds || []).filter((id) =>
-    state.accounts.some((a) => a.id === id)
+  const validDefaultAccIds = normalizeAiAccountIds(
+    state.settings.statsDefaultAccountIds,
+    state.accounts
   );
   const scopedTx = filterTransactionsByAccounts(state.transactions, validDefaultAccIds);
   const scopeInfo = buildAccountScopeLabel(validDefaultAccIds, state.accounts);
@@ -922,23 +1258,8 @@ export async function requestDailyAiAnalysis(
   const quarterDigest = buildPeriodDigest('quarter', now, scopedTx, state);
   const yearDigest = buildPeriodDigest('year', now, scopedTx, state);
 
-  const catMap = new Map(state.categories.map((c) => [c.id, c.name]));
-  const budgetSummary = {
-    period: state.budget.period,
-    totalAmount: state.budget.totalAmount,
-    categoryLimits: Object.entries(state.budget.categoryLimits || {})
-      .filter(([, lim]) => lim > 0)
-      .slice(0, 6)
-      .map(([cid, lim]) => ({ category: catMap.get(cid) || cid, limit: lim })),
-  };
-
-  const goalsSummary = state.savingsGoals.slice(0, 4).map((g) => ({
-    name: g.name,
-    current: round2(g.currentAmount),
-    target: round2(g.targetAmount),
-    pct: g.targetAmount > 0 ? Math.round((g.currentAmount / g.targetAmount) * 100) : 0,
-    deadline: g.deadline || undefined,
-  }));
+  const budgetSummary = buildValidBudgetSummary(state);
+  const goalsSummary = buildSavingsGoalsSummary(state);
 
   const dataBundle = {
     today: `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`,
@@ -987,6 +1308,7 @@ export async function requestDailyAiAnalysis(
       if (llmRes.finishReason === 'length' || llmRes.finishReason === 'MAX_TOKENS') {
         return {
           ok: false,
+          accountIds: validDefaultAccIds,
           accountScope: scopeInfo.display,
           error: '大模型输出被长度截断导致 JSON 不完整，请重试或切换为 deepseek-chat',
         };
@@ -994,6 +1316,7 @@ export async function requestDailyAiAnalysis(
       const snippet = llmRes.text.replace(/\s+/g, ' ').slice(0, 48);
       return {
         ok: false,
+        accountIds: validDefaultAccIds,
         accountScope: scopeInfo.display,
         error: `大模型返回内容解析失败（非标准 JSON${snippet ? `：${snippet}…` : ''}），请点击重新同步或更换模型`,
       };
@@ -1008,6 +1331,7 @@ export async function requestDailyAiAnalysis(
     return {
       ok: true,
       reports,
+      accountIds: validDefaultAccIds,
       accountScope: scopeInfo.display,
     };
   } catch (err) {
@@ -1022,6 +1346,7 @@ export async function requestDailyAiAnalysis(
           : formatNetworkError(err);
     return {
       ok: false,
+      accountIds: validDefaultAccIds,
       accountScope: scopeInfo.display,
       error,
     };

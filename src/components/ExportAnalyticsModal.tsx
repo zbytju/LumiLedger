@@ -7,13 +7,22 @@ import {
   FileSpreadsheet,
   FileText,
   Image as ImageIcon,
+  RefreshCw,
   RotateCcw,
+  Sparkles,
   Wallet,
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type { PeriodType } from '../types';
-import { formatSyncShortTime } from '../utils/aiClient';
+import {
+  buildAiScopeCacheKey,
+  findMatchingCachedAiReport,
+  formatAiPeriodLabel,
+  formatSyncShortTime,
+  type MatchedAiReportResult,
+  normalizeAiAccountIds,
+} from '../utils/aiClient';
 import { computePeriodAnalytics } from '../utils/analytics';
 import {
   type AnalyticsAccountSummary,
@@ -80,7 +89,7 @@ export const ExportAnalyticsModal: React.FC<ExportAnalyticsModalProps> = ({
   initialDate,
   initialAccountIds,
 }) => {
-  const { state, updateSettings, showToast } = useStore();
+  const { state, updateSettings, showToast, scopedAiLoadingKey, generateScopedAiReport } = useStore();
   const baseCode = getBaseCurrencyCode(state.settings);
   const currencySym = getCurrencySymbol(baseCode);
 
@@ -94,6 +103,8 @@ export const ExportAnalyticsModal: React.FC<ExportAnalyticsModalProps> = ({
   );
   const [includeAiReport, setIncludeAiReport] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [exportStage, setExportStage] = useState<'idle' | 'generating_ai' | 'building_file'>('idle');
+  const [aiError, setAiError] = useState<string | null>(null);
   const prevOpenRef = useRef(false);
 
   useBackHandler(open, onClose);
@@ -103,9 +114,14 @@ export const ExportAnalyticsModal: React.FC<ExportAnalyticsModalProps> = ({
       setExportPeriod(initialPeriod);
       setExportDate(initialDate || toLocalDateKey(new Date()));
       setSelectedAccountIds(initialAccountIds ? [...initialAccountIds] : []);
+      setAiError(null);
     }
     prevOpenRef.current = open;
   }, [open, initialPeriod, initialDate, initialAccountIds]);
+
+  useEffect(() => {
+    setAiError(null);
+  }, [exportPeriod, exportDate, selectedAccountIds]);
 
   const validSelectedAccountIds = useMemo(
     () => selectedAccountIds.filter((id) => state.accounts.some((a) => a.id === id)),
@@ -204,18 +220,70 @@ export const ExportAnalyticsModal: React.FC<ExportAnalyticsModalProps> = ({
   }, [isAccountFiltered, state.accounts, selectedAccountSet, allAccountStats]);
 
   const aiReports = state.aiAnalysis?.reports;
-  const matchedAiReport = useMemo(() => {
-    if (!aiReports) return null;
-    if (exportPeriod === 'quarter') return aiReports.quarter;
-    if (exportPeriod === 'year') return aiReports.year;
-    return aiReports.month;
-  }, [aiReports, exportPeriod]);
+  const sortedSelectedAccountIds = useMemo(
+    () => normalizeAiAccountIds(validSelectedAccountIds, state.accounts),
+    [validSelectedAccountIds, state.accounts]
+  );
+  const targetPeriodLabel = useMemo(
+    () => formatAiPeriodLabel(exportPeriod, exportAnchor),
+    [exportPeriod, exportAnchor]
+  );
+  const targetCacheKey = useMemo(
+    () =>
+      buildAiScopeCacheKey(
+        state.settings.activeBookId,
+        exportPeriod,
+        exportAnchor,
+        sortedSelectedAccountIds
+      ),
+    [state.settings.activeBookId, exportPeriod, exportAnchor, sortedSelectedAccountIds]
+  );
+  const matchedAi = useMemo(
+    () =>
+      findMatchingCachedAiReport(state.aiAnalysis, {
+        bookId: state.settings.activeBookId,
+        period: exportPeriod,
+        anchor: exportAnchor,
+        accountIds: sortedSelectedAccountIds,
+        accountScopeDisplay: accountScope.display,
+      }),
+    [
+      state.aiAnalysis,
+      state.settings.activeBookId,
+      exportPeriod,
+      exportAnchor,
+      sortedSelectedAccountIds,
+      accountScope.display,
+    ]
+  );
+  const isAiConfigured = Boolean(state.aiConfig?.enabled && state.aiConfig?.apiKey.trim());
+  const canAttachAi = Boolean(matchedAi || isAiConfigured);
+  const isGeneratingTargetAi = scopedAiLoadingKey === targetCacheKey;
 
   const toggleAccount = (accId: string) => {
     triggerHaptic('light');
     setSelectedAccountIds((prev) =>
       prev.includes(accId) ? prev.filter((id) => id !== accId) : [...prev, accId]
     );
+  };
+
+  const handleManualGenerateAi = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (exporting || isGeneratingTargetAi || !isAiConfigured) return;
+    triggerHaptic('light');
+    setAiError(null);
+    const res = await generateScopedAiReport({
+      period: exportPeriod,
+      anchor: exportAnchor,
+      accountIds: sortedSelectedAccountIds,
+      force: true,
+      silent: false,
+    });
+    if (!res.ok) {
+      setAiError(res.error || 'AI 分析生成失败');
+    } else {
+      setIncludeAiReport(true);
+    }
   };
 
   const handleExport = async () => {
@@ -229,16 +297,45 @@ export const ExportAnalyticsModal: React.FC<ExportAnalyticsModalProps> = ({
     const activeBook = state.books.find((b) => b.id === state.settings.activeBookId);
     const fmtMeta = FORMAT_OPTIONS.find((f) => f.id === exportFormat) || FORMAT_OPTIONS[0];
     setExporting(true);
+    setAiError(null);
     try {
+      let resolvedAi: MatchedAiReportResult | null = matchedAi;
+      if (includeAiReport && canAttachAi && !resolvedAi && isAiConfigured) {
+        setExportStage('generating_ai');
+        const res = await generateScopedAiReport({
+          period: exportPeriod,
+          anchor: exportAnchor,
+          accountIds: sortedSelectedAccountIds,
+          force: true,
+          silent: true,
+        });
+        if (!res.ok || !res.entry) {
+          const msg = res.error || 'AI 分析生成失败，可重试或关闭 AI 结论后直接导出';
+          setAiError(msg);
+          showToast(`AI 分析生成失败：${msg}`, 'warning');
+          return;
+        }
+        resolvedAi = {
+          report: res.entry.report,
+          providerLabel: res.entry.providerLabel,
+          model: res.entry.model,
+          syncedAt: res.entry.syncedAt,
+          accountScope: res.entry.accountScope,
+          source: 'scoped',
+          cacheKey: res.entry.cacheKey,
+        };
+      }
+
+      setExportStage('building_file');
       const aiSection: AnalyticsExportAiSection | undefined =
-        includeAiReport && matchedAiReport
+        includeAiReport && resolvedAi
           ? {
-              activeReport: matchedAiReport,
-              allReports: aiReports,
-              providerLabel: state.aiAnalysis?.reportProviderLabel,
-              model: state.aiAnalysis?.reportModel,
-              syncedAt: state.aiAnalysis?.lastSuccessAt,
-              accountScope: state.aiAnalysis?.reportAccountScope,
+              activeReport: resolvedAi.report,
+              allReports: resolvedAi.source === 'daily' ? aiReports : undefined,
+              providerLabel: resolvedAi.providerLabel,
+              model: resolvedAi.model,
+              syncedAt: resolvedAi.syncedAt,
+              accountScope: resolvedAi.accountScope || accountScope.display,
             }
           : undefined;
 
@@ -278,6 +375,7 @@ export const ExportAnalyticsModal: React.FC<ExportAnalyticsModalProps> = ({
       showToast(`导出统计汇总失败: ${String(e)}`, 'warning');
     } finally {
       setExporting(false);
+      setExportStage('idle');
     }
   };
 
@@ -446,46 +544,101 @@ export const ExportAnalyticsModal: React.FC<ExportAnalyticsModalProps> = ({
           <div className="text-[11px] text-[var(--text-muted)] leading-snug">{activeFmtDesc}</div>
         </div>
 
-        {matchedAiReport && (
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic('light');
-              setIncludeAiReport((v) => !v);
-            }}
-            className={`w-full rounded-2xl px-3 py-2.5 flex items-center justify-between gap-2 text-left spring-press border ${
-              includeAiReport
-                ? 'bg-[var(--accent-primary)]/10 border-[var(--accent-primary)]/25'
-                : 'glass-surface border-transparent'
-            }`}
-          >
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <Bot
-                size={15}
-                className={includeAiReport ? 'text-[var(--accent-primary)] shrink-0' : 'text-[var(--text-muted)] shrink-0'}
-              />
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-[var(--text-primary)]">
-                  写入 AI 大模型分析结论
-                </div>
-                <div className="text-[10px] text-[var(--text-muted)] truncate">
-                  {matchedAiReport.periodLabel} · {state.aiAnalysis?.reportProviderLabel || 'AI'}
-                  {state.aiAnalysis?.lastSuccessAt
-                    ? ` · 同步于 ${formatSyncShortTime(state.aiAnalysis.lastSuccessAt)}`
-                    : ''}
-                </div>
-              </div>
-            </div>
-            <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+        {canAttachAi && (
+          <div className="space-y-1.5">
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => {
+                triggerHaptic('light');
+                setIncludeAiReport((v) => !v);
+                setAiError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setIncludeAiReport((v) => !v);
+                  setAiError(null);
+                }
+              }}
+              className={`w-full rounded-2xl px-3 py-2.5 flex items-center justify-between gap-2 text-left spring-press border cursor-pointer ${
                 includeAiReport
-                  ? 'accent-btn'
-                  : 'glass-pill text-[var(--text-muted)]'
+                  ? 'bg-[var(--accent-primary)]/10 border-[var(--accent-primary)]/25'
+                  : 'glass-surface border-transparent'
               }`}
             >
-              {includeAiReport ? '已包含' : '不含'}
-            </span>
-          </button>
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <Bot
+                  size={15}
+                  className={
+                    includeAiReport
+                      ? 'text-[var(--accent-primary)] shrink-0'
+                      : 'text-[var(--text-muted)] shrink-0'
+                  }
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-[var(--text-primary)]">
+                    写入 AI 大模型分析结论
+                  </div>
+                  {matchedAi ? (
+                    <div className="text-[10px] text-[var(--text-muted)] truncate">
+                      已匹配 {matchedAi.report.periodLabel} · {matchedAi.providerLabel || 'AI'}
+                      {matchedAi.syncedAt
+                        ? ` · 同步于 ${formatSyncShortTime(matchedAi.syncedAt)}`
+                        : ''}
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-[var(--text-muted)] leading-snug">
+                      暂无「{targetPeriodLabel}」匹配缓存，开启后将按当前周期与所选账户实时生成
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {isAiConfigured && (
+                  <button
+                    type="button"
+                    disabled={exporting || isGeneratingTargetAi}
+                    onClick={(e) => void handleManualGenerateAi(e)}
+                    title={matchedAi ? '重新生成当前范围 AI 分析' : '立即生成当前范围 AI 分析'}
+                    aria-label={matchedAi ? '重新生成当前范围 AI 分析' : '立即生成当前范围 AI 分析'}
+                    className="glass-pill px-2 py-0.5 rounded-full text-[10px] font-semibold text-[var(--accent-primary)] inline-flex items-center gap-1 spring-press disabled:opacity-50"
+                  >
+                    {matchedAi ? (
+                      <RefreshCw size={10} className={isGeneratingTargetAi ? 'animate-spin' : ''} />
+                    ) : (
+                      <Sparkles size={10} className={isGeneratingTargetAi ? 'animate-pulse' : ''} />
+                    )}
+                    <span>{isGeneratingTargetAi ? '生成中' : matchedAi ? '刷新' : '先生成'}</span>
+                  </button>
+                )}
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                    includeAiReport
+                      ? 'accent-btn'
+                      : 'glass-pill text-[var(--text-muted)]'
+                  }`}
+                >
+                  {includeAiReport ? (matchedAi ? '已包含' : '导出生成') : '不含'}
+                </span>
+              </div>
+            </div>
+            {aiError && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/20 px-2.5 py-1.5 text-[11px] text-rose-600 flex items-center justify-between gap-2">
+                <span className="leading-snug flex-1">{aiError}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIncludeAiReport(false);
+                    setAiError(null);
+                  }}
+                  className="px-2 py-0.5 rounded-lg bg-rose-500 text-white text-[10px] font-bold shrink-0"
+                >
+                  不含 AI
+                </button>
+              </div>
+            )}
+          </div>
         )}
 
         <div className="glass-surface rounded-2xl p-3 text-xs space-y-1">
@@ -523,12 +676,18 @@ export const ExportAnalyticsModal: React.FC<ExportAnalyticsModalProps> = ({
 
         <button
           type="button"
-          disabled={exporting}
+          disabled={exporting || isGeneratingTargetAi}
           onClick={() => void handleExport()}
           className="w-full accent-btn py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 spring-press disabled:opacity-60"
         >
           <Download size={15} />
-          <span>{exporting ? '正在生成报告...' : '立即导出汇总报告'}</span>
+          <span>
+            {exportStage === 'generating_ai'
+              ? `正在生成 ${targetPeriodLabel} AI 分析...`
+              : exporting
+                ? '正在生成报告...'
+                : '立即导出汇总报告'}
+          </span>
         </button>
       </div>
     </ModalPortal>

@@ -12,6 +12,7 @@ import {
 import type {
   Account,
   AiConfig,
+  AiScopedReportCacheEntry,
   AppSettings,
   AppState,
   BudgetConfig,
@@ -19,6 +20,7 @@ import type {
   CurrencyCode,
   CustomAchievement,
   LedgerBook,
+  PeriodType,
   QuickTemplate,
   RecurringRule,
   SavingsGoal,
@@ -27,13 +29,19 @@ import type {
   WebDavConfig,
 } from '../types';
 import {
+  buildAiScopeCacheKey,
   clearAiSyncInFlight,
+  findMatchingCachedAiReport,
+  formatAiPeriodLabel,
   getAiProviderPreset,
   markAiSyncInFlight,
+  normalizeAiAccountIds,
   readAiSyncInFlight,
   requestDailyAiAnalysis,
+  requestScopedPeriodAiAnalysis,
 } from '../utils/aiClient';
 import { evaluateAchievements } from '../utils/analytics';
+import { buildAccountScopeLabel } from '../utils/csv';
 import {
   convertAmount,
   createDefaultExchangeRates,
@@ -135,7 +143,15 @@ interface StoreContextValue {
   updateWebDav: (patch: Partial<WebDavConfig>) => void;
   updateAiConfig: (patch: Partial<AiConfig>) => void;
   aiSyncing: boolean;
+  scopedAiLoadingKey: string | null;
   syncAiAnalysis: (options?: { force?: boolean; silent?: boolean }) => Promise<boolean>;
+  generateScopedAiReport: (params: {
+    period: PeriodType;
+    anchor: Date;
+    accountIds?: string[];
+    force?: boolean;
+    silent?: boolean;
+  }) => Promise<{ ok: boolean; entry?: AiScopedReportCacheEntry; error?: string }>;
   clearAiReport: () => void;
   loadDemoDataset: () => void;
   replaceFullState: (next: AppState) => void;
@@ -222,6 +238,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [pendingConfirm, setPendingConfirm] = useState<ConfirmRequest | null>(null);
   const [ratesLoading, setRatesLoading] = useState(false);
   const [aiSyncing, setAiSyncing] = useState(false);
+  const [scopedAiLoadingKey, setScopedAiLoadingKey] = useState<string | null>(null);
   const stateRef = useRef<AppState>(state);
   stateRef.current = state;
   const undoStackRef = useRef<UndoEntry[]>([]);
@@ -230,6 +247,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const toastSeqRef = useRef(1);
   const autoRatesCheckedRef = useRef(false);
   const aiSyncInFlightRef = useRef(false);
+  const scopedAiInFlightKeyRef = useRef<string | null>(null);
 
   const requestConfirm = useCallback((req: ConfirmRequest) => {
     triggerHaptic('light');
@@ -1258,6 +1276,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               reportProviderLabel: preset.shortName,
               reportModel: cfg.model.trim(),
               reportBookId: syncingState.settings.activeBookId,
+              reportAccountIds: res.accountIds,
               reportAccountScope: res.accountScope,
               reports: res.reports,
             },
@@ -1308,6 +1327,124 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       } finally {
         aiSyncInFlightRef.current = false;
         setAiSyncing(false);
+      }
+    },
+    [commitState, showToast]
+  );
+
+  const generateScopedAiReport = useCallback(
+    async (params: {
+      period: PeriodType;
+      anchor: Date;
+      accountIds?: string[];
+      force?: boolean;
+      silent?: boolean;
+    }): Promise<{ ok: boolean; entry?: AiScopedReportCacheEntry; error?: string }> => {
+      const snapshot = stateRef.current;
+      const cfg = snapshot.aiConfig || createDefaultAiConfig();
+      const silent = params.silent ?? false;
+      const force = params.force ?? false;
+
+      if (!cfg.apiKey.trim()) {
+        const msg = '请先在「我的 → AI 大模型配置」中填入 API Key';
+        if (!silent) showToast(msg, 'warning');
+        return { ok: false, error: msg };
+      }
+      if (!cfg.model.trim()) {
+        const msg = '请先填写或选择大模型名称';
+        if (!silent) showToast(msg, 'warning');
+        return { ok: false, error: msg };
+      }
+
+      const sortedAccountIds = normalizeAiAccountIds(params.accountIds, snapshot.accounts);
+      const scopeInfo = buildAccountScopeLabel(sortedAccountIds, snapshot.accounts);
+      const cacheKey = buildAiScopeCacheKey(
+        snapshot.settings.activeBookId,
+        params.period,
+        params.anchor,
+        sortedAccountIds
+      );
+
+      if (!force) {
+        const matched = findMatchingCachedAiReport(snapshot.aiAnalysis, {
+          bookId: snapshot.settings.activeBookId,
+          period: params.period,
+          anchor: params.anchor,
+          accountIds: sortedAccountIds,
+          accountScopeDisplay: scopeInfo.display,
+        });
+        if (matched) {
+          const periodLabel = formatAiPeriodLabel(params.period, params.anchor);
+          const entry: AiScopedReportCacheEntry =
+            snapshot.aiAnalysis?.scopedCache?.[cacheKey] || {
+              cacheKey,
+              bookId: snapshot.settings.activeBookId,
+              period: params.period,
+              periodStartKey: cacheKey.split('::')[2] || '',
+              periodLabel,
+              accountIds: sortedAccountIds,
+              accountScope: matched.accountScope || scopeInfo.display,
+              providerLabel: matched.providerLabel || getAiProviderPreset(cfg.provider).shortName,
+              model: matched.model || cfg.model.trim(),
+              syncedAt: matched.syncedAt || Date.now(),
+              report: matched.report,
+            };
+          return { ok: true, entry };
+        }
+      }
+
+      if (scopedAiInFlightKeyRef.current === cacheKey) {
+        return { ok: false, error: '该周期 AI 分析正在生成中，请稍候' };
+      }
+
+      scopedAiInFlightKeyRef.current = cacheKey;
+      setScopedAiLoadingKey(cacheKey);
+      try {
+        const res = await requestScopedPeriodAiAnalysis(snapshot, {
+          period: params.period,
+          anchor: params.anchor,
+          accountIds: sortedAccountIds,
+        });
+        if (res.ok && res.entry) {
+          const nextEntry = res.entry;
+          commitState((prev) => {
+            const prevAi = prev.aiAnalysis || createDefaultAiAnalysis();
+            const mergedCache: Record<string, AiScopedReportCacheEntry> = {
+              ...(prevAi.scopedCache || {}),
+              [nextEntry.cacheKey]: nextEntry,
+            };
+            // Keep at most 24 most recent scoped AI reports to avoid bloating local storage
+            const entries = Object.values(mergedCache).sort((a, b) => b.syncedAt - a.syncedAt);
+            const prunedCache: Record<string, AiScopedReportCacheEntry> = {};
+            for (const item of entries.slice(0, 24)) {
+              prunedCache[item.cacheKey] = item;
+            }
+            return {
+              ...prev,
+              aiAnalysis: {
+                ...prevAi,
+                scopedCache: prunedCache,
+              },
+            };
+          });
+          if (!silent) {
+            triggerHaptic('medium');
+            showToast(`已生成「${nextEntry.periodLabel}」AI 消费分析 ✨`, 'success');
+          }
+          return { ok: true, entry: nextEntry };
+        }
+        const errMsg = res.error || '生成失败，请检查网络或 API 配置';
+        if (!silent) showToast(`AI 分析生成失败：${errMsg}`, 'warning');
+        return { ok: false, error: errMsg };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (!silent) showToast(`AI 分析生成失败：${errMsg}`, 'warning');
+        return { ok: false, error: errMsg };
+      } finally {
+        if (scopedAiInFlightKeyRef.current === cacheKey) {
+          scopedAiInFlightKeyRef.current = null;
+          setScopedAiLoadingKey(null);
+        }
       }
     },
     [commitState, showToast]
@@ -1454,7 +1591,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         updateWebDav,
         updateAiConfig,
         aiSyncing,
+        scopedAiLoadingKey,
         syncAiAnalysis,
+        generateScopedAiReport,
         clearAiReport,
         loadDemoDataset,
         replaceFullState,
